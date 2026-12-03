@@ -73,7 +73,9 @@ final class APIClient {
                 return try await execute(endpoint, retryOnAuth: false, decode: decode)
             }
             guard (200..<300).contains(http.statusCode) else {
-                if endpoint.path.hasPrefix("/api/v1/shopify/packing"),
+                // Order detail sends a structured 404 when the order is gone; a bare 404 means an older server.
+                if endpoint.path.hasPrefix("/api/v1/shopify/packing")
+                    || (http.statusCode == 404 && endpoint.path.hasPrefix("/api/v1/shopify/orders/")),
                    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let detail = object["detail"] as? [String: Any],
                    let message = detail["message"] as? String, !message.isEmpty {

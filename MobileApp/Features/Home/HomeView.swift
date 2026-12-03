@@ -209,7 +209,7 @@ struct HomeView: View {
         case .picking(let id): InventoryDetailView(pickingId: id)
         case .packingShipment(let id): PackingView(shipmentId: id)
         case .manufacturingOrder(let id): ManufacturingDetailView(orderId: id, workOrdersFirst: true)
-        case .shopifyOrder(let id): OdooWebView(title: "Order", targetURL: "/web#model=shopify.order&id=\(id)&view_type=form")
+        case .shopifyOrder(let id): OrderDetailView(orderId: id)
         case .salesOrder(let id): SalesOrderDetailView(orderId: id)
         case .todo(let id): TodoDetailView(taskId: id)
         default: EmptyView()

@@ -26,7 +26,13 @@ struct HomePulseView: View {
             VStack(alignment: .leading, spacing: 24) {
                 overviewHeader
                 if let error = menu.errorMessage { LoadFailureView(message: error) { Task { await refresh() } } }
-                if menu.isLoading && menu.items.isEmpty { ProgressView("Getting your day ready…").frame(maxWidth: .infinity, minHeight: 120) }
+                if menu.isLoading && menu.items.isEmpty {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 12) { placeholderTile; placeholderTile }
+                        Text("Loading your production and to-dos placeholder").font(.subheadline)
+                        Text("Another placeholder line of work").font(.subheadline)
+                    }.skeleton(true).accessibilityLabel("Getting your day ready")
+                }
                 activity
                 attention
                 if hasManufacturing { productionSection }
@@ -43,15 +49,17 @@ struct HomePulseView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(uiColor: .systemBackground))
-        .navigationTitle("Homestead Gristmill")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(greeting)
+        .navigationBarTitleDisplayMode(typeSize.isAccessibilitySize ? .inline : .large)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { open("settings") } label: { Image(systemName: "person.crop.circle").font(.title3) }
                     .accessibilityLabel("Account and settings")
             }
         }
-        .refreshable { await refresh() }
+        .refreshable { await refresh(); Haptics.play(.tap) }
+        .animation(.default, value: model.fulfillment.value?.total)
+        .animation(.default, value: model.production.value?.total)
         .task(id: RefreshKey(client: api.client.map(ObjectIdentifier.init), online: network.isOnline, active: scenePhase == .active, fulfillment: hasFulfillment, manufacturing: hasManufacturing, todo: hasTodo, admin: isAdmin)) {
             guard network.isOnline, scenePhase == .active, let client = api.client else { return }
             while !Task.isCancelled {
@@ -64,10 +72,9 @@ struct HomePulseView: View {
     private var overviewHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Overview").font(.title2.weight(.bold))
+                Text([auth.user?.name.split(separator: " ").first.map(String.init), Date.now.formatted(.dateTime.weekday(.wide).month(.wide).day())].compactMap { $0 }.joined(separator: " · "))
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 Spacer()
-                Text(Date.now.formatted(.dateTime.month(.abbreviated).day()))
-                    .font(.subheadline).foregroundStyle(.secondary)
             }
             if !network.isOnline {
                 Label("Offline · showing your last update", systemImage: "wifi.slash")
@@ -111,17 +118,19 @@ struct HomePulseView: View {
                 Text(title).font(.subheadline).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(alignment: .firstTextBaseline) {
-                    Text(value ?? "—").font(.title.weight(.semibold)).monospacedDigit()
+                    Text(value ?? "00").font(.system(.largeTitle, design: .rounded, weight: .bold)).monospacedDigit()
+                        .rollingNumber(value)
+                        .skeleton(loading && value == nil)
                     Spacer(minLength: 8)
-                    if loading && value == nil { ProgressView() }
-                    else { Image(systemName: symbol).font(.body).foregroundStyle(.secondary) }
+                    Image(systemName: symbol).font(.title3).foregroundStyle(WorkplaceTheme.accent)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
-            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }.buttonStyle(PressableCardStyle())
     }
 
     @ViewBuilder private var attention: some View {
@@ -131,7 +140,7 @@ struct HomePulseView: View {
         let production = model.production.value?.attention ?? 0
         if review > 0 || production > 0 || overdue > 0 || dueToday > 0 {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Needs attention").font(.subheadline.weight(.semibold)).padding(.bottom, 6)
+                Text("Needs attention").font(.headline).padding(.bottom, 10)
                     .accessibilityAddTraits(.isHeader)
                 if overdue > 0 {
                     attentionRow("\(overdue) \(overdue == 1 ? "order is" : "orders are") overdue to ship", destination: "unfulfilled")
@@ -152,11 +161,13 @@ struct HomePulseView: View {
     private func attentionRow(_ text: String, destination: String) -> some View {
         Button { open(destination) } label: {
             HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.circle").foregroundStyle(WorkplaceTheme.attention)
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(WorkplaceTheme.attention)
                 Text(text).foregroundStyle(.primary).frame(maxWidth: .infinity, alignment: .leading)
                 chevron
-            }.font(.subheadline).frame(minHeight: 44).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            }.font(.subheadline.weight(.medium)).padding(.horizontal, 12).frame(minHeight: 48)
+                .background(WorkplaceTheme.attention.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+        }.buttonStyle(PressableCardStyle()).padding(.bottom, 8)
     }
 
     private var productionSection: some View {
@@ -184,17 +195,16 @@ struct HomePulseView: View {
                     Divider()
                 }
                 if pulse.limited { Text("Activity covers the first 200 orders.").font(.caption).foregroundStyle(.secondary).padding(.top, 8) }
-            } else if model.production.isLoading { ProgressView("Loading production…").padding(.vertical, 12) }
+            } else if model.production.isLoading { SkeletonRows(count: 2) }
             if let error = model.production.error { LoadFailureView(message: error) { Task { await refresh() } } }
             freshness(model.production.updatedAt, failed: model.production.error != nil)
         }
     }
 
     private func productionStatus(_ row: ProductionPulseRow) -> some View {
-        Text(row.overdue ? "Overdue" : row.statusLabel)
-            .font(.caption)
-            .foregroundStyle(row.overdue || ["blocked", "paused", "to_close"].contains(row.status) ? WorkplaceTheme.attention : Color.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+        StatusChip(text: row.overdue ? "Overdue" : row.statusLabel,
+                   tint: row.overdue || ["blocked", "paused", "to_close"].contains(row.status) ? WorkplaceTheme.attention
+                       : row.status == "running" ? WorkplaceTheme.accent : Color.secondary)
     }
 
     private var todoSection: some View {
@@ -207,13 +217,14 @@ struct HomePulseView: View {
                 ForEach(tasks.items.prefix(3)) { task in
                     NavigationLink { TodoDetailView(taskId: task.id) } label: {
                         HStack(spacing: 12) {
+                            Image(systemName: "circle").foregroundStyle(.tertiary).accessibilityHidden(true)
                             Text(task.name).font(.subheadline).foregroundStyle(.primary).frame(maxWidth: .infinity, alignment: .leading)
                             chevron
                         }.padding(.vertical, 12).frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain)
                     Divider()
                 }
-            } else if model.todos.isLoading { ProgressView("Loading to-dos…").padding(.vertical, 12) }
+            } else if model.todos.isLoading { SkeletonRows(count: 2) }
             if let error = model.todos.error { LoadFailureView(message: error) { Task { await refresh() } } }
             freshness(model.todos.updatedAt, failed: model.todos.error != nil)
         }
@@ -229,11 +240,28 @@ struct HomePulseView: View {
     private func shortcut(_ title: String, symbol: String, destination: String) -> some View {
         Button { open(destination) } label: {
             HStack(spacing: 10) {
-                Image(systemName: symbol).frame(width: 22)
+                Image(systemName: symbol).frame(width: 22).foregroundStyle(WorkplaceTheme.accent)
                 Text(title).frame(maxWidth: .infinity, alignment: .leading)
                 chevron
-            }.font(.subheadline).frame(minHeight: 48).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            }.font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 50)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(Rectangle())
+        }.buttonStyle(PressableCardStyle()).padding(.bottom, 8)
+    }
+
+    private var greeting: String {
+        let hour = Calendar.current.component(.hour, from: .now)
+        let part: String = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
+        return part
+    }
+
+    private var placeholderTile: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Placeholder title").font(.subheadline)
+            Text("00").font(.largeTitle.weight(.bold))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var chevron: some View {

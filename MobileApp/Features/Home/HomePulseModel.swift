@@ -11,9 +11,12 @@ struct FulfillmentOrder: Decodable, Identifiable {
     var shipBy: Date? = nil
     var deadlineStatus: String? = nil
     var deadlineBasis: String? = nil
+    /// Server verdict when it sends one; older servers omit it.
+    var priorityShipping: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, state
+        case priorityShipping = "priority_shipping"
         case shipBy = "ship_by", deadlineStatus = "deadline_status", deadlineBasis = "deadline_basis"
         case orderName = "order_name", customerName = "customer_name", createdAt = "created_at"
         case totalItems = "total_items", requestedShippingMethod = "requested_shipping_method"
