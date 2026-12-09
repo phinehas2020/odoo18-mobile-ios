@@ -39,7 +39,7 @@ jobs:
             -project MobileOdoo.xcodeproj -scheme MobileOdoo \
             -destination "id=$SIMULATOR_UDID" \
             -derivedDataPath DerivedData \
-            CODE_SIGNING_ALLOWED=NO | tee build.log | grep -E "error:|warning: unre|BUILD|\*\* " || true
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= | tee build.log | grep -E "error:|warning: unre|BUILD|\*\* " || true
           grep -q "TEST BUILD SUCCEEDED" build.log
 
       - name: Unit tests
@@ -50,7 +50,7 @@ jobs:
             -destination "id=$SIMULATOR_UDID" \
             -derivedDataPath DerivedData \
             -only-testing:MobileOdooTests \
-            CODE_SIGNING_ALLOWED=NO | tee test.log | grep -E "Test Case .* (failed|passed)|error:|Executed|\*\* " || true
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= | tee test.log | grep -E "Test Case .* (failed|passed)|error:|Executed|\*\* " || true
           grep -q "TEST EXECUTE SUCCEEDED" test.log
 
       - name: Keep logs when something fails
