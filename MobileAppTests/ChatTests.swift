@@ -173,6 +173,45 @@ final class ChatTests: XCTestCase {
         XCTAssertTrue(bot.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
     }
 
+    func testAssistantRepliesAreSplitIntoMarkdownBlocks() {
+        let reply = """
+        ## Order 1042
+        It is waiting on a **label**.
+        1. Reprint it
+           - from Packing
+        2. Scan it
+
+        ```
+        HG_5LB_WW x 2
+        ```
+
+        | Step | Command |
+        | --- | --- |
+        | Find | `a | b` |
+
+        > Ask Batyah if it fails.
+        ---
+        """
+        XCTAssertEqual(ChatMarkdown.parse(reply), [
+            .heading(2, "Order 1042"),
+            .paragraph("It is waiting on a **label**."),
+            .list([
+                ChatMarkdownItem(level: 0, marker: "1.", text: "Reprint it"),
+                ChatMarkdownItem(level: 1, marker: "◦", text: "from Packing"),
+                ChatMarkdownItem(level: 0, marker: "2.", text: "Scan it"),
+            ]),
+            .code("HG_5LB_WW x 2"),
+            .table([["Step", "Command"], ["Find", "`a | b`"]]),
+            .quote("Ask Batyah if it fails."),
+            .rule,
+        ])
+        XCTAssertEqual(ChatMarkdown.parse("Plain reply with 2 * 3 and #1042."), [.paragraph("Plain reply with 2 * 3 and #1042.")])
+        XCTAssertEqual(ChatMarkdown.parse("```\nnever closed"), [.code("never closed")], "A reply cut off mid-block still shows")
+        let inline = ChatMarkdown.inline("Run `fleet doctor`, see https://example.com/a")
+        XCTAssertEqual(String(inline.characters), "Run fleet doctor, see https://example.com/a")
+        XCTAssertEqual(inline.runs.compactMap { $0.link }, [URL(string: "https://example.com/a")!])
+    }
+
     func testInitialsAndWorkingText() {
         XCTAssertEqual(ChatFormat.initials("Anna Miller"), "AM")
         XCTAssertEqual(ChatFormat.initials("shipping"), "S")

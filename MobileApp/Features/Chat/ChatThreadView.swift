@@ -453,9 +453,13 @@ struct ChatMessageRow: View {
                     Text("This message was removed.").font(.body).italic().foregroundStyle(.secondary)
                 } else {
                     if !message.text.isEmpty {
-                        Text(ChatFormat.attributed(message.text, markdown: markdown))
-                            .font(.body)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if markdown {
+                            ChatMarkdownView(message.text)
+                        } else {
+                            Text(ChatFormat.attributed(message.text, markdown: false))
+                                .font(.body)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     ForEach(message.attachments) { attachment in
                         ChatAttachmentView(attachment: attachment, opening: opening == attachment.id) { open(attachment) }
