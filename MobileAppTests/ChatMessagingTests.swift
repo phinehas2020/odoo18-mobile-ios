@@ -101,4 +101,10 @@ final class ChatMessagingTests: XCTestCase {
         XCTAssertTrue(ChatRecipientEntity.search(all, for: "nobody").isEmpty)
         XCTAssertEqual(ChatRecipientEntity.search(all, for: "").count, 4)
     }
+
+    func testPhoneReportsItsBuildSoTheServerKnowsItHasChat() {
+        XCTAssertEqual(DeviceRegistrationService.appVersion(info: ["CFBundleShortVersionString": "1.0", "CFBundleVersion": "16"]), "1.0 (16)")
+        XCTAssertEqual(DeviceRegistrationService.appVersion(info: ["CFBundleShortVersionString": "1.0"]), "1.0")
+        XCTAssertNil(DeviceRegistrationService.appVersion(info: [:]))
+    }
 }
