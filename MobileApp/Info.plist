@@ -17,13 +17,17 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>15</string>
+	<string>16</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>This app uses your camera to scan barcodes, capture required quality-check photos, and take photos you send in chat.</string>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>INSendMessageIntent</string>
+	</array>
 	<key>NSUserNotificationUsageDescription</key>
-	<string>Notifications keep you up to date on assigned work and shipping deadlines.</string>
+	<string>Notifications keep you up to date on messages, assigned work and shipping deadlines.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

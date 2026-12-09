@@ -172,6 +172,7 @@ final class ChatThreadModel: ObservableObject {
             lastReadId = max(lastReadId, message.id)
             if conversation?.isMember == false { conversation?.isMember = true }
             onActivity?(message)
+            if let conversation { ChatNotifications.donateSent(to: conversation, text: item.text) }
         } catch {
             guard let index = pending.firstIndex(where: { $0.token == item.token }) else { return }
             pending[index].failure = ChatAPI.message(for: error, fallback: "Not sent.")

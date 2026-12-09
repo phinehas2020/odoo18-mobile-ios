@@ -68,6 +68,8 @@ final class ChatStore: ObservableObject {
             errorMessage = nil
             hasLoaded = true
             setAvailable(true)
+            ChatNotifications.setBadge(unreadTotal)
+            ChatIntentData.noteRecipients(response.items)
         } catch {
             guard current == generation else { return }
             if case APIError.httpStatus(404) = error {
@@ -95,6 +97,8 @@ final class ChatStore: ObservableObject {
         hasLoaded = false
         errorMessage = nil
         drafts = [:]
+        ChatNotifications.setBadge(0)
+        ChatIntentData.clear()
     }
 
     func conversation(_ id: Int) -> ChatConversation? { conversations.first { $0.id == id } }
@@ -116,6 +120,8 @@ final class ChatStore: ObservableObject {
     func markRead(_ id: Int) {
         guard let index = conversations.firstIndex(where: { $0.id == id }), conversations[index].unreadCount != 0 else { return }
         conversations[index].unreadCount = 0
+        ChatNotifications.setBadge(unreadTotal)
+        ChatNotifications.clearDelivered(conversationId: id)
     }
 
     /// Keeps the list preview current for messages seen in an open conversation.

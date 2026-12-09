@@ -1,3 +1,4 @@
+import Intents
 import SwiftUI
 
 struct HomeView: View {
@@ -51,6 +52,11 @@ struct HomeView: View {
         }
         .onChange(of: networkMonitor.isOnline) { _, online in
             if online { Task { await syncEngine.refresh() } }
+        }
+        .onContinueUserActivity("INSendMessageIntent") { activity in
+            // Someone tapped a conversation Siri suggested.
+            let identifier = (activity.interaction?.intent as? INSendMessageIntent)?.conversationIdentifier
+            if let id = ChatPush.conversationId(fromIdentifier: identifier) { appState.deepLink = .chat(id: id) }
         }
         .onChange(of: appState.deepLink, initial: true) { _, link in
             guard let link else { return }

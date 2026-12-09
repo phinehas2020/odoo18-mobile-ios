@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey : Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        ChatNotifications.registerCategories()
         // People are asked once after signing in (NotificationPermission). On launch,
         // authorized devices re-register so the server always has the current token.
         UNUserNotificationCenter.current().getNotificationSettings { settings in
@@ -32,6 +33,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse
     ) async {
         let userInfo = response.notification.request.content.userInfo
+        // Reply and Mark as Read finish here without opening the app.
+        if await ChatNotifications.handle(response) { return }
         NotificationCenter.default.post(name: .deepLinkReceived, object: userInfo)
     }
 
