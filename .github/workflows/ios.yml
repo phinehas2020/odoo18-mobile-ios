@@ -1,0 +1,63 @@
+name: iOS build and unit tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate the Xcode project
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: Pick a simulator
+        run: |
+          xcodebuild -version
+          UDID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          runtimes = json.load(sys.stdin)['devices']
+          ios = sorted((name for name in runtimes if 'iOS' in name), reverse=True)
+          print(next(d['udid'] for name in ios for d in runtimes[name] if d['name'].startswith('iPhone')))
+          ")
+          echo "SIMULATOR_UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project MobileOdoo.xcodeproj -scheme MobileOdoo \
+            -destination "id=$SIMULATOR_UDID" \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO | tee build.log | grep -E "error:|warning: unre|BUILD|\*\* " || true
+          grep -q "TEST BUILD SUCCEEDED" build.log
+
+      - name: Unit tests
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -project MobileOdoo.xcodeproj -scheme MobileOdoo \
+            -destination "id=$SIMULATOR_UDID" \
+            -derivedDataPath DerivedData \
+            -only-testing:MobileOdooTests \
+            CODE_SIGNING_ALLOWED=NO | tee test.log | grep -E "Test Case .* (failed|passed)|error:|Executed|\*\* " || true
+          grep -q "TEST EXECUTE SUCCEEDED" test.log
+
+      - name: Keep logs when something fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-logs
+          path: |
+            build.log
+            test.log

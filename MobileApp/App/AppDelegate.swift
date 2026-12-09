@@ -40,7 +40,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        let userInfo = notification.request.content.userInfo
+        if let deeplink = userInfo["deeplink"] as? [String: Any], deeplink["module"] as? String == "chat" {
+            let conversationId = deeplink["id"] as? Int
+            // Open conversations and the tab badge refresh immediately instead of waiting for the next poll.
+            let isOnScreen = await MainActor.run { () -> Bool in
+                NotificationCenter.default.post(name: .chatActivity, object: conversationId)
+                return conversationId != nil && ChatPresence.activeConversationId == conversationId
+            }
+            if isOnScreen { return [] }   // the message is already appearing in front of them
+        }
+        return [.banner, .list, .sound]
     }
 
 }

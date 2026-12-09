@@ -1,0 +1,374 @@
+import XCTest
+import SwiftUI
+@testable import MobileOdoo
+
+final class ChatTests: XCTestCase {
+    static let listFixture = Data(#"""
+    {"items":[
+      {"id":40,"kind":"dm","name":"Gristmill Assistant","description":"","is_member":true,"is_bot":true,"other_partner_id":90,
+       "member_count":2,"unread_count":1,"muted":false,
+       "last_message":{"id":900,"text":"It is waiting on a label.","date":"2026-12-09 20:15:00","author_name":"Gristmill Assistant","is_mine":false},
+       "last_activity":"2026-12-09 20:15:00"},
+      {"id":13,"kind":"channel","name":"shipping","description":"Trucks and labels","is_member":true,"is_bot":false,"other_partner_id":null,
+       "member_count":6,"unread_count":3,"muted":false,
+       "last_message":{"id":880,"text":"Truck is here","date":"2026-12-09 19:02:00","author_name":"Anna Miller","is_mine":false},
+       "last_activity":"2026-12-09 19:02:00"},
+      {"id":17,"kind":"group","name":"owners","description":"","is_member":true,"is_bot":false,"other_partner_id":null,
+       "member_count":2,"unread_count":4,"muted":true,"last_message":null,"last_activity":"2026-12-01 10:00:00"},
+      {"id":21,"kind":"dm","name":"Ben Stone","description":"","is_member":true,"is_bot":false,"other_partner_id":8,
+       "member_count":2,"unread_count":0,"muted":false,
+       "last_message":{"id":870,"text":"Got a minute?","date":"2026-12-08 15:00:00","author_name":"Me","is_mine":true},
+       "last_activity":"2026-12-08 15:00:00"}
+    ],
+    "unread_total":4,
+    "me":{"partner_id":7,"name":"Cara Field","is_bot":false,"title":"Packing lead"}}
+    """#.utf8)
+
+    static func message(_ id: Int, _ text: String, author: Int = 8, name: String = "Ben Stone", mine: Bool = false,
+                        date: String = "2026-12-09 19:00:00", bot: Bool = false) -> String {
+        #"""
+        {"id":\#(id),"kind":"message","text":"\#(text)","date":"\#(date)",
+         "author":{"partner_id":\#(author),"name":"\#(name)","is_bot":\#(bot),"title":""},
+         "is_mine":\#(mine),"edited":false,"removed":false,"attachments":[],"reactions":[]}
+        """#
+    }
+
+    static func page(_ messages: [String], hasMore: Bool = false, working: [String] = [], seen: Int? = nil,
+                     unread: Int = 0, firstUnread: Int? = nil) -> Data {
+        let names = working.map { "\"\($0)\"" }.joined(separator: ",")
+        return Data(#"""
+        {"items":[\#(messages.joined(separator: ","))],"has_more":\#(hasMore),"working":[\#(names)],
+         "seen_message_id":\#(seen.map(String.init) ?? "null"),"unread_count":\#(unread),
+         "first_unread_id":\#(firstUnread.map(String.init) ?? "null")}
+        """#.utf8)
+    }
+
+    @MainActor
+    private func client() -> APIClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        return APIClient(baseURL: URL(string: "https://example.com")!, authStore: AuthStore(), session: URLSession(configuration: config), errorStore: nil)
+    }
+
+    private func respond(_ status: Int, _ body: Data, for request: URLRequest) -> (HTTPURLResponse, Data) {
+        (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, body)
+    }
+
+    private func body(of request: URLRequest) -> [String: Any] {
+        var data = request.httpBody
+        if data == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+            defer { buffer.deallocate() }
+            while stream.hasBytesAvailable {
+                let read = stream.read(buffer, maxLength: 4096)
+                if read <= 0 { break }
+                collected.append(buffer, count: read)
+            }
+            data = collected
+        }
+        return (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+    }
+
+    private func makeDefaults() -> UserDefaults {
+        let name = "chat-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    override func tearDown() {
+        MockURLProtocol.requestHandler = nil
+        super.tearDown()
+    }
+
+    // MARK: Models
+
+    func testConversationListDecodesAndGroupsAssistantChannelsAndDirectMessages() throws {
+        let list = try DateCoding.decoder.decode(ChatConversationList.self, from: Self.listFixture)
+        XCTAssertEqual(list.items.count, 4)
+        XCTAssertEqual(list.me?.name, "Cara Field")
+        XCTAssertEqual(list.items[0].lastMessage?.date, ISO8601DateFormatter().date(from: "2026-12-09T20:15:00Z"), "Odoo's naive datetimes are UTC")
+        XCTAssertEqual(list.items[1].title, "#shipping")
+        XCTAssertEqual(list.items[3].title, "Ben Stone")
+        let sections = ChatStore.sections(list.items, matching: "")
+        XCTAssertEqual(sections.map(\.title), ["Assistant", "Channels", "Direct messages"])
+        XCTAssertEqual(sections[1].items.map(\.name), ["shipping", "owners"], "Private groups sit with channels")
+        XCTAssertEqual(ChatStore.sections(list.items, matching: "ben").flatMap(\.items).map(\.id), [21])
+        XCTAssertTrue(ChatStore.sections(list.items, matching: "nothing").isEmpty)
+    }
+
+    func testUnknownKindsAndMissingFieldsFromANewerServerStillDecode() throws {
+        let data = Data(#"{"items":[{"id":5,"kind":"thread","name":"later"}],"me":{"partner_id":7}}"#.utf8)
+        let list = try DateCoding.decoder.decode(ChatConversationList.self, from: data)
+        XCTAssertEqual(list.items.first?.kind, .group)
+        XCTAssertEqual(list.items.first?.unreadCount, 0)
+        XCTAssertEqual(list.me?.name, "Unknown")
+        let message = try DateCoding.decoder.decode(ChatMessage.self, from: Data(#"{"id":1,"kind":"poll"}"#.utf8))
+        XCTAssertEqual(message.kind, .message)
+        XCTAssertEqual(message.text, "")
+    }
+
+    func testSendRequestUsesServerFieldNames() throws {
+        let request = ChatSendRequest(text: "Hi", attachments: [ChatUpload(name: "a.jpg", dataBase64: "QUJD")], clientToken: "tok")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: DateCoding.encoder.encode(request)) as? [String: Any])
+        XCTAssertEqual(json["text"] as? String, "Hi")
+        XCTAssertEqual(json["client_token"] as? String, "tok")
+        let attachment = try XCTUnwrap((json["attachments"] as? [[String: Any]])?.first)
+        XCTAssertEqual(attachment["data_base64"] as? String, "QUJD")
+        let channel = ChatCreateChannelRequest(name: "milling", description: nil, isPrivate: true, partnerIds: [8])
+        let channelJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: DateCoding.encoder.encode(channel)) as? [String: Any])
+        XCTAssertEqual(channelJSON["private"] as? Bool, true)
+        XCTAssertEqual(channelJSON["partner_ids"] as? [Int], [8])
+    }
+
+    // MARK: Timeline
+
+    private func decode(_ json: String) throws -> ChatMessage {
+        try DateCoding.decoder.decode(ChatMessage.self, from: Data(json.utf8))
+    }
+
+    func testTimelineGroupsByDayAndCollapsesRunsFromOnePerson() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let messages = try [
+            decode(Self.message(1, "Morning", date: "2026-12-08 14:00:00")),
+            decode(Self.message(2, "Second thought", date: "2026-12-08 14:02:00")),
+            decode(Self.message(3, "Much later", date: "2026-12-08 14:20:00")),
+            decode(Self.message(4, "Reply", author: 9, name: "Anna Miller", date: "2026-12-08 14:21:00")),
+            decode(Self.message(5, "Next day", author: 9, name: "Anna Miller", date: "2026-12-09 14:21:30")),
+        ]
+        let pending = ChatPendingMessage(token: "t1", text: "On my way", uploads: [], createdAt: Date(), failure: nil)
+        let rows = ChatTimeline.rows(messages: messages, pending: [pending], firstUnreadId: 4, calendar: utc)
+        let shape: [String] = rows.map { row in
+            switch row {
+            case .day: return "day"
+            case .unreadMarker: return "new"
+            case .message(let message, let header): return "\(message.id)\(header ? "H" : "")"
+            case .pending: return "pending"
+            }
+        }
+        XCTAssertEqual(shape, ["day", "1H", "2", "3H", "new", "4H", "day", "5H", "pending"])
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count, "Row ids must be unique for scrolling")
+    }
+
+    func testMergeReplacesEditedMessagesAndKeepsServerOrder() throws {
+        let existing = try [decode(Self.message(1, "one")), decode(Self.message(3, "three"))]
+        let incoming = try [decode(Self.message(3, "three edited")), decode(Self.message(2, "two"))]
+        let merged = ChatTimeline.merge(existing, with: incoming)
+        XCTAssertEqual(merged.map(\.id), [1, 2, 3])
+        XCTAssertEqual(merged.last?.text, "three edited")
+    }
+
+    func testStaffTextIsNeverParsedAsMarkdownButAssistantRepliesAre() {
+        let staff = ChatFormat.attributed("SKU HG_5LB_WW *urgent* see https://example.com/orders/1042", markdown: false)
+        XCTAssertEqual(String(staff.characters), "SKU HG_5LB_WW *urgent* see https://example.com/orders/1042")
+        let links = staff.runs.compactMap { $0.link }
+        XCTAssertEqual(links, [URL(string: "https://example.com/orders/1042")!], "Links are tappable")
+        let bot = ChatFormat.attributed("It is waiting on a **label**.\n- Reprint it", markdown: true)
+        XCTAssertEqual(String(bot.characters), "It is waiting on a label.\n- Reprint it", "Bold markers are applied, line breaks kept")
+        XCTAssertTrue(bot.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+    }
+
+    func testInitialsAndWorkingText() {
+        XCTAssertEqual(ChatFormat.initials("Anna Miller"), "AM")
+        XCTAssertEqual(ChatFormat.initials("shipping"), "S")
+        XCTAssertEqual(ChatFormat.initials("  "), "?")
+        XCTAssertEqual(ChatFormat.working(["Gristmill Assistant"]), "Gristmill Assistant is working on it…")
+        XCTAssertEqual(ChatFormat.working([]), "")
+    }
+
+    func testPhotosAreShrunkBeforeSending() throws {
+        let big = UIGraphicsImageRenderer(size: CGSize(width: 3000, height: 1500)).image { context in
+            UIColor.orange.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 3000, height: 1500))
+        }
+        let data = try XCTUnwrap(ChatImageEncoder.jpeg(from: big))
+        let image = try XCTUnwrap(UIImage(data: data))
+        XCTAssertLessThanOrEqual(max(image.size.width * image.scale, image.size.height * image.scale), 2048)
+        let upload = try XCTUnwrap(ChatImageEncoder.upload(from: big, index: 2, now: Date(timeIntervalSince1970: 100)))
+        XCTAssertEqual(upload.name, "photo-100-2.jpg")
+        XCTAssertNotNil(Data(base64Encoded: upload.dataBase64))
+    }
+
+    // MARK: Deep links
+
+    func testChatPushOpensTheConversation() {
+        XCTAssertEqual(DeepLinkParser.parse(userInfo: ["deeplink": ["module": "chat", "id": 13]]), .chat(id: 13))
+        XCTAssertEqual(DeepLinkParser.parse(userInfo: ["deeplink": ["module": "chat"]]), .chatHome)
+    }
+
+    // MARK: Store
+
+    @MainActor
+    func testStoreLoadsBadgeIgnoresMutedAndRemembersTheServerHasChat() async {
+        let defaults = makeDefaults()
+        let store = ChatStore(defaults: defaults)
+        XCTAssertFalse(store.isAvailable, "The tab stays hidden until the server answers")
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.url?.path, "/api/v1/chat/conversations")
+            return self.respond(200, Self.listFixture, for: request)
+        }
+        await store.load(client: client())
+        XCTAssertTrue(store.hasLoaded)
+        XCTAssertTrue(store.isAvailable)
+        XCTAssertEqual(store.unreadTotal, 4, "Muted conversations do not count toward the badge")
+        store.markRead(13)
+        XCTAssertEqual(store.unreadTotal, 1)
+        XCTAssertTrue(ChatStore(defaults: defaults).isAvailable, "Remembered for the next launch")
+    }
+
+    @MainActor
+    func testStoreHidesChatOnServersWithoutTheModule() async {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: "chatAvailableOnServer")
+        let store = ChatStore(defaults: defaults)
+        MockURLProtocol.requestHandler = { request in self.respond(404, Data(#"{"detail":"Not Found"}"#.utf8), for: request) }
+        await store.load(client: client())
+        XCTAssertFalse(store.isAvailable)
+        XCTAssertNotNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testStoreKeepsPreviewCurrentFromAnOpenConversation() async throws {
+        let store = ChatStore(defaults: makeDefaults())
+        MockURLProtocol.requestHandler = { request in self.respond(200, Self.listFixture, for: request) }
+        await store.load(client: client())
+        store.notePreview(13, message: try decode(Self.message(990, "Unloaded", mine: true)))
+        XCTAssertEqual(store.conversation(13)?.lastMessage?.text, "Unloaded")
+        store.notePreview(13, message: try decode(Self.message(100, "Old news")))
+        XCTAssertEqual(store.conversation(13)?.lastMessage?.text, "Unloaded", "Older messages never replace the preview")
+    }
+
+    // MARK: Conversation
+
+    @MainActor
+    func testLoadMarksReadAndShowsWhereUnreadBegins() async {
+        var readBody: [String: Any] = [:]
+        MockURLProtocol.requestHandler = { request in
+            switch (request.httpMethod ?? "", request.url?.path ?? "") {
+            case ("GET", "/api/v1/chat/conversations/13/messages"):
+                return self.respond(200, Self.page([Self.message(1, "old", mine: true), Self.message(2, "new one"), Self.message(3, "new two")],
+                                                   hasMore: true, unread: 2, firstUnread: 2), for: request)
+            case ("POST", "/api/v1/chat/conversations/13/read"):
+                readBody = self.body(of: request)
+                return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request)
+            case ("GET", "/api/v1/chat/conversations/13"):
+                return self.respond(200, Data(#"{"id":13,"kind":"channel","name":"shipping","is_member":true,"member_count":6,"members":[{"partner_id":8,"name":"Ben Stone"}]}"#.utf8), for: request)
+            default:
+                XCTFail("Unexpected request \(request.httpMethod ?? "") \(request.url?.path ?? "")")
+                return self.respond(500, Data(), for: request)
+            }
+        }
+        let model = ChatThreadModel(conversationId: 13)
+        var read = false
+        model.onRead = { read = true }
+        await model.load(client: client())
+        XCTAssertTrue(model.hasLoaded)
+        XCTAssertEqual(model.messages.map(\.id), [1, 2, 3])
+        XCTAssertTrue(model.hasMore)
+        XCTAssertEqual(model.firstUnreadId, 2)
+        XCTAssertEqual(readBody["last_message_id"] as? Int, 3)
+        XCTAssertTrue(read)
+        XCTAssertEqual(model.conversation?.members.map(\.name), ["Ben Stone"])
+    }
+
+    @MainActor
+    func testPollAsksOnlyForNewerMessagesAndReportsOthersReplies() async {
+        var queries: [String] = []
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                queries.append(request.url?.query ?? "")
+                if queries.count == 1 { return self.respond(200, Self.page([Self.message(5, "first", mine: true)]), for: request) }
+                return self.respond(200, Self.page([Self.message(6, "Why is order 1042 stuck?", author: 90, name: "Gristmill Assistant", bot: true)],
+                                                   working: ["Gristmill Assistant"], seen: 5), for: request)
+            }
+            if path.hasSuffix("/read") { return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request) }
+            return self.respond(200, Data(#"{"id":40,"kind":"dm","name":"Gristmill Assistant","is_bot":true}"#.utf8), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 40)
+        let client = client()
+        await model.load(client: client)
+        let arrived = await model.poll(client: client)
+        XCTAssertTrue(arrived)
+        XCTAssertTrue(queries[1].contains("after=5"), "Polling only asks for what is new")
+        XCTAssertEqual(model.messages.map(\.id), [5, 6])
+        XCTAssertEqual(model.working, ["Gristmill Assistant"])
+        XCTAssertEqual(model.seenMessageId, 5)
+        XCTAssertTrue(model.rendersMarkdown(model.messages[1]))
+        XCTAssertFalse(model.rendersMarkdown(model.messages[0]))
+    }
+
+    @MainActor
+    func testFailedSendStaysVisibleAndRetryReusesTheSameToken() async {
+        var tokens: [String] = []
+        var attempts = 0
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "POST", path.hasSuffix("/messages") {
+                attempts += 1
+                tokens.append(self.body(of: request)["client_token"] as? String ?? "")
+                if attempts == 1 { throw URLError(.timedOut) }
+                return self.respond(201, Data(Self.message(77, "Pallet 4 is ready", author: 7, name: "Cara Field", mine: true).utf8), for: request)
+            }
+            return self.respond(200, Self.page([]), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 13)
+        let client = client()
+        var activity: [Int] = []
+        model.onActivity = { activity.append($0.id) }
+        await model.send(text: "  Pallet 4 is ready  ", client: client)
+        XCTAssertEqual(model.pending.count, 1)
+        XCTAssertEqual(model.pending.first?.text, "Pallet 4 is ready")
+        XCTAssertTrue(model.pending.first?.isFailed == true, "A failed message is kept with a retry, never dropped")
+        XCTAssertTrue(model.messages.isEmpty)
+        await model.retry(model.pending[0], client: client)
+        XCTAssertTrue(model.pending.isEmpty)
+        XCTAssertEqual(model.messages.map(\.id), [77])
+        XCTAssertEqual(tokens.count, 2)
+        XCTAssertEqual(tokens[0], tokens[1], "The server uses the token to avoid posting twice")
+        XCTAssertFalse(tokens[0].isEmpty)
+        XCTAssertEqual(activity, [77])
+    }
+
+    @MainActor
+    func testEmptyMessagesAreNotSent() async {
+        MockURLProtocol.requestHandler = { request in
+            XCTFail("Nothing should be sent")
+            return self.respond(500, Data(), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 13)
+        await model.send(text: "   \n ", client: client())
+        XCTAssertTrue(model.pending.isEmpty)
+    }
+
+    @MainActor
+    func testServerRejectionIsShownInItsOwnWords() async {
+        MockURLProtocol.requestHandler = { request in
+            self.respond(422, Data(#"{"detail":"That file is too large. Photos and files must be under 12 MB."}"#.utf8), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 13)
+        await model.send(text: "", uploads: [ChatUpload(name: "a.jpg", dataBase64: "QUJD")], client: client())
+        XCTAssertEqual(model.pending.first?.failure, "That file is too large. Photos and files must be under 12 MB.")
+    }
+
+    @MainActor
+    func testReactionTogglesAgainstWhatIAlreadyChose() async throws {
+        var sent: [[String: Any]] = []
+        MockURLProtocol.requestHandler = { request in
+            sent.append(self.body(of: request))
+            return self.respond(200, Data(#"{"id":9,"kind":"message","text":"ok","reactions":[]}"#.utf8), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 13)
+        var message = try decode(Self.message(9, "ok"))
+        message.reactions = [ChatReaction(emoji: "👍", count: 2, mine: true, names: ["Me", "Ben"])]
+        let client = client()
+        await model.toggleReaction("👍", on: message, client: client)
+        await model.toggleReaction("✅", on: message, client: client)
+        XCTAssertEqual(sent.map { $0["add"] as? Bool }, [false, true])
+        XCTAssertEqual(sent.map { $0["emoji"] as? String }, ["👍", "✅"])
+    }
+}

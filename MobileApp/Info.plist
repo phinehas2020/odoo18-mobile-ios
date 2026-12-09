@@ -21,7 +21,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>This app uses your camera to scan barcodes and capture required quality-check photos.</string>
+	<string>This app uses your camera to scan barcodes, capture required quality-check photos, and take photos you send in chat.</string>
 	<key>NSUserNotificationUsageDescription</key>
 	<string>Notifications keep you up to date on assigned work and shipping deadlines.</string>
 	<key>UILaunchScreen</key>

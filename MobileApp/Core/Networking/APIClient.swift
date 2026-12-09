@@ -44,6 +44,11 @@ final class APIClient {
         let _: Bool = try await execute(endpoint, retryOnAuth: retryOnAuth) { _ in true }
     }
 
+    /// Raw bytes, for authenticated downloads such as chat photos.
+    func sendData(_ endpoint: Endpoint, retryOnAuth: Bool = true) async throws -> Data {
+        try await execute(endpoint, retryOnAuth: retryOnAuth) { $0 }
+    }
+
     private func execute<T>(_ endpoint: Endpoint, retryOnAuth: Bool,
                             decode: (Data) throws -> T) async throws -> T {
         let requestID = UUID().uuidString

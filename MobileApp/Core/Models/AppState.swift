@@ -19,4 +19,6 @@ enum DeepLink: Hashable {
     case salesOrder(id: Int)
     case todoHome
     case todo(id: Int)
+    case chatHome
+    case chat(id: Int)
 }

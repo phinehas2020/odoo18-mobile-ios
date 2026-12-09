@@ -24,6 +24,9 @@ struct DeepLinkParser {
             case "todo", "project_todo":
                 if let id { return .todo(id: id) }
                 return .todoHome
+            case "chat":
+                if let id, id > 0 { return .chat(id: id) }
+                return .chatHome
             case "settings":
                 return .settings
             default:

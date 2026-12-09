@@ -6,10 +6,13 @@ struct HomeView: View {
     @EnvironmentObject private var apiProvider: APIClientProvider
     @EnvironmentObject private var syncEngine: SyncEngine
     @EnvironmentObject private var networkMonitor: NetworkMonitor
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel = MenuViewModel()
+    @StateObject private var chatStore = ChatStore()
     @State private var tab = "home"
     @State private var homePath = NavigationPath()
     @State private var workPath = NavigationPath()
+    @State private var chatPath = NavigationPath()
     @State private var warehousePath = NavigationPath()
     @State private var morePath = NavigationPath()
     @State private var search = ""
@@ -23,9 +26,25 @@ struct HomeView: View {
     /// Odoo's To-Do app (`project_todo`) is handled natively instead of in a web view.
     static func isTodo(_ item: MenuItem) -> Bool { ["project_todo", "todo"].contains(item.key) }
 
+    private struct ChatRefreshKey: Hashable { let client: ObjectIdentifier?; let active, online, visible: Bool }
+
     var body: some View {
         workspaceTabs
+        .environmentObject(chatStore)
         .tint(WorkplaceTheme.accent)
+        .task(id: ChatRefreshKey(client: apiProvider.client.map { ObjectIdentifier($0) }, active: scenePhase == .active,
+                                 online: networkMonitor.isOnline, visible: tab == "chat")) {
+            // Unread counts for the tab badge; quicker while the Chat tab is showing.
+            guard scenePhase == .active, networkMonitor.isOnline, let client = apiProvider.client else { return }
+            while !Task.isCancelled {
+                await chatStore.load(client: client)
+                do { try await Task.sleep(for: .seconds(tab == "chat" ? 15 : 60)) } catch { return }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .chatActivity)) { _ in
+            guard let client = apiProvider.client else { return }
+            Task { await chatStore.load(client: client) }
+        }
         .task(id: apiProvider.client.map { ObjectIdentifier($0) }) {
             await reload()
             await syncEngine.refresh()
@@ -49,6 +68,8 @@ struct HomeView: View {
             case .settings: tab = "more"; morePath.append("settings")
             case .todoHome: tab = "more"; morePath.append("todo")
             case .todo: tab = "more"; morePath.append(link)
+            case .chatHome: chatStore.noteChatPush(); tab = "chat"; chatPath = NavigationPath()
+            case .chat: chatStore.noteChatPush(); tab = "chat"; chatPath = NavigationPath(); chatPath.append(link)
             }
             appState.deepLink = nil
         }
@@ -67,6 +88,10 @@ struct HomeView: View {
             TabView(selection: $tab) {
                 Tab("Home", systemImage: "house", value: "home") { homeWorkspace }
                 Tab("Work", systemImage: "checklist", value: "work") { workWorkspace }
+                if chatStore.isAvailable {
+                    Tab("Chat", systemImage: "bubble.left.and.bubble.right", value: "chat") { chatWorkspace }
+                        .badge(chatStore.unreadTotal)
+                }
                 Tab("Warehouse", systemImage: "shippingbox", value: "warehouse") { warehouseWorkspace }
                 Tab("More", systemImage: "ellipsis.circle", value: "more") { moreWorkspace }
             }
@@ -74,6 +99,10 @@ struct HomeView: View {
             TabView(selection: $tab) {
                 homeWorkspace.tabItem { Label("Home", systemImage: "house") }.tag("home")
                 workWorkspace.tabItem { Label("Work", systemImage: "checklist") }.tag("work")
+                if chatStore.isAvailable {
+                    chatWorkspace.tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }.tag("chat")
+                        .badge(chatStore.unreadTotal)
+                }
                 warehouseWorkspace.tabItem { Label("Warehouse", systemImage: "shippingbox") }.tag("warehouse")
                 moreWorkspace.tabItem { Label("More", systemImage: "ellipsis.circle") }.tag("more")
             }
@@ -93,6 +122,14 @@ struct HomeView: View {
             .id("\(authStore.user?.id ?? 0)-\(authStore.user?.companyId ?? 0)-\(apiProvider.client.map { String(describing: ObjectIdentifier($0)) } ?? "none")")
             .navigationDestination(for: String.self) { destination($0) }
             .navigationDestination(for: DeepLink.self) { deepDestination($0) }
+        }
+    }
+
+    private var chatWorkspace: some View {
+        NavigationStack(path: $chatPath) {
+            ChatListView { id in chatPath.append(DeepLink.chat(id: id)) }
+                .navigationDestination(for: String.self) { destination($0) }
+                .navigationDestination(for: DeepLink.self) { deepDestination($0) }
         }
     }
 
@@ -212,6 +249,7 @@ struct HomeView: View {
         case .shopifyOrder(let id): OrderDetailView(orderId: id)
         case .salesOrder(let id): SalesOrderDetailView(orderId: id)
         case .todo(let id): TodoDetailView(taskId: id)
+        case .chat(let id): ChatThreadView(conversationId: id, initial: chatStore.conversation(id))
         default: EmptyView()
         }
     }
