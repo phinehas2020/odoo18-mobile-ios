@@ -86,6 +86,7 @@ final class ChatTests: XCTestCase {
 
     // MARK: Models
 
+    @MainActor
     func testConversationListDecodesAndGroupsAssistantChannelsAndDirectMessages() throws {
         let list = try DateCoding.decoder.decode(ChatConversationList.self, from: Self.listFixture)
         XCTAssertEqual(list.items.count, 4)
