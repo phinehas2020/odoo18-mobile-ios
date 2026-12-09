@@ -34,10 +34,11 @@ final class ChatTests: XCTestCase {
     }
 
     static func page(_ messages: [String], hasMore: Bool = false, working: [String] = [], seen: Int? = nil,
-                     unread: Int = 0, firstUnread: Int? = nil) -> Data {
+                     unread: Int = 0, firstUnread: Int? = nil, draft: String? = nil) -> Data {
         let names = working.map { "\"\($0)\"" }.joined(separator: ",")
+        let drafts = draft.map { #""drafts":[{"name":"Gristmill Assistant","text":"\#($0)"}],"# } ?? ""
         return Data(#"""
-        {"items":[\#(messages.joined(separator: ","))],"has_more":\#(hasMore),"working":[\#(names)],
+        {"items":[\#(messages.joined(separator: ","))],"has_more":\#(hasMore),"working":[\#(names)],\#(drafts)
          "seen_message_id":\#(seen.map(String.init) ?? "null"),"unread_count":\#(unread),
          "first_unread_id":\#(firstUnread.map(String.init) ?? "null")}
         """#.utf8)
@@ -171,6 +172,70 @@ final class ChatTests: XCTestCase {
         let bot = ChatFormat.attributed("It is waiting on a **label**.\n- Reprint it", markdown: true)
         XCTAssertEqual(String(bot.characters), "It is waiting on a label.\n- Reprint it", "Bold markers are applied, line breaks kept")
         XCTAssertTrue(bot.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+    }
+
+    @MainActor
+    func testStreamedReplyShowsWhileWrittenThenGivesWayToTheMessage() async throws {
+        var polls = 0
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                polls += 1
+                switch polls {
+                case 1: return self.respond(200, Self.page([Self.message(5, "Why is 1042 stuck?", mine: true)]), for: request)
+                case 2: return self.respond(200, Self.page([], working: ["Gristmill Assistant"]), for: request)
+                case 3: return self.respond(200, Self.page([], working: ["Gristmill Assistant"], draft: "It is waiting"), for: request)
+                default:
+                    return self.respond(200, Self.page([Self.message(6, "It is waiting on a label.", author: 90,
+                                                                     name: "Gristmill Assistant", bot: true)]), for: request)
+                }
+            }
+            if path.hasSuffix("/read") { return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request) }
+            return self.respond(200, Data(#"{"id":40,"kind":"dm","name":"Gristmill Assistant","is_bot":true}"#.utf8), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 40)
+        let client = client()
+        await model.load(client: client)
+        await model.poll(client: client)
+        XCTAssertNil(model.streaming, "Working, but nothing written yet")
+        XCTAssertEqual(model.pollInterval, .seconds(2))
+        await model.poll(client: client)
+        XCTAssertEqual(model.pollInterval, .milliseconds(900))
+        let whole = ChatDraft(name: "Gristmill Assistant", text: "It is waiting")
+        for _ in 0..<200 where model.streaming != whole { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.streaming, whole)
+        await model.poll(client: client)
+        XCTAssertNil(model.streaming, "The finished message replaces the draft at once")
+        XCTAssertEqual(model.messages.last?.text, "It is waiting on a label.")
+        XCTAssertEqual(model.pollInterval, .seconds(4))
+    }
+
+    func testStreamedReplyIsRevealedByExtendingOnly() {
+        let target = "Order **S1042** is waiting on a label. Reprint it from the packing screen."
+        var shown = ""
+        var steps = 0
+        while shown != target {
+            let next = ChatStream.advance(shown: shown, target: target)
+            XCTAssertTrue(next.hasPrefix(shown) && next.count > shown.count && target.hasPrefix(next))
+            shown = next
+            steps += 1
+        }
+        XCTAssertGreaterThan(steps, 5, "Revealed gradually, not in one jump")
+        XCTAssertLessThan(steps, 40, "Catches up quickly when far behind")
+        XCTAssertEqual(ChatStream.advance(shown: target, target: target), target)
+        // If the server's text is not a continuation, fall back to what both agree on.
+        XCTAssertEqual(ChatStream.advance(shown: "Order S9", target: "Order"), "Order")
+    }
+
+    func testPageDecodesDraftsAndToleratesServersWithoutThem() throws {
+        let decoder = JSONDecoder()
+        let old = try decoder.decode(ChatMessagePage.self, from: Self.page([], working: ["Gristmill Assistant"]))
+        XCTAssertEqual(old.drafts, [])
+        let live = try decoder.decode(ChatMessagePage.self,
+                                      from: Self.page([], working: ["Gristmill Assistant"], draft: "It is waiting"))
+        XCTAssertEqual(live.drafts, [ChatDraft(name: "Gristmill Assistant", text: "It is waiting")])
+        let empty = try decoder.decode(ChatMessagePage.self, from: Self.page([], working: ["Gristmill Assistant"], draft: ""))
+        XCTAssertEqual(empty.drafts, [], "Nothing written yet is not a draft")
     }
 
     func testAssistantRepliesAreSplitIntoMarkdownBlocks() {

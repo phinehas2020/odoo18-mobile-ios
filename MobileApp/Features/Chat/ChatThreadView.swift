@@ -96,8 +96,8 @@ struct ChatThreadView: View {
             model.onRead = { [weak store] in store?.markRead(conversationId) }
             if !model.hasLoaded { await model.load(client: client) } else { await model.poll(client: client) }
             while !Task.isCancelled {
-                // Faster while an assistant is preparing a reply.
-                do { try await Task.sleep(for: .seconds(model.working.isEmpty ? 4 : 2)) } catch { return }
+                // Faster while an assistant is preparing a reply, faster still while it streams.
+                do { try await Task.sleep(for: model.pollInterval) } catch { return }
                 guard network.isOnline else { continue }
                 if await model.poll(client: client), !atBottom { newBelow = true }
             }
@@ -132,7 +132,15 @@ struct ChatThreadView: View {
                 ForEach(model.rows) { row in
                     rowView(row).id(row.id)
                 }
-                if !model.working.isEmpty {
+                if let streaming = model.streaming, !streaming.text.isEmpty {
+                    // The reply as it is written. The finished message takes its place.
+                    ChatMessageRow(
+                        message: ChatMessage(id: -1, text: streaming.text,
+                                             author: ChatPerson(partnerId: -1, name: streaming.name, isBot: true)),
+                        showsHeader: true, markdown: true)
+                    .id("streaming")
+                    .accessibilityLabel("\(streaming.name) is writing a reply")
+                } else if !model.working.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(ChatFormat.working(model.working)).font(.subheadline).foregroundStyle(.secondary)
@@ -149,6 +157,10 @@ struct ChatThreadView: View {
             .frame(maxWidth: .infinity)
         }
         .defaultScrollAnchor(.bottom)
+        .onChange(of: model.streaming?.text) { _, _ in
+            // Keep the newest words in view, but never pull someone back who scrolled up to read.
+            if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
         .scrollDismissesKeyboard(.interactively)
         .background(Color(uiColor: .systemBackground))
     }

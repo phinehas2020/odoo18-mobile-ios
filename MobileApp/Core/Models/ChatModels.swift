@@ -250,18 +250,49 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     }
 }
 
+/// The reply an assistant is writing right now: all of its text so far.
+struct ChatDraft: Decodable, Equatable {
+    let name: String
+    let text: String
+
+    init(name: String, text: String) { self.name = name; self.text = text }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+    }
+
+    enum CodingKeys: String, CodingKey { case name, text }
+}
+
+/// Reveals a streamed reply a little at a time, so text that arrives in bursts reads as typing.
+enum ChatStream {
+    /// The next text to show on the way from `shown` to `target`: a longer prefix of `target`.
+    /// Bigger steps when far behind, so the display never trails the server by more than a moment.
+    static func advance(shown: String, target: String) -> String {
+        var kept = shown
+        if !target.hasPrefix(kept) { kept = kept.commonPrefix(with: target) }
+        let remaining = target.count - kept.count
+        guard remaining > 0 else { return kept }
+        return String(target.prefix(kept.count + max(2, remaining / 12)))
+    }
+}
+
 struct ChatMessagePage: Decodable {
     let items: [ChatMessage]
     let hasMore: Bool
     /// Assistants currently preparing a reply.
     let working: [String]
+    /// What they have written so far, from servers that stream replies. Empty otherwise.
+    let drafts: [ChatDraft]
     /// Direct messages: the newest message the other person has seen.
     let seenMessageId: Int?
     let unreadCount: Int
     let firstUnreadId: Int?
 
     enum CodingKeys: String, CodingKey {
-        case items, working
+        case items, working, drafts
         case hasMore = "has_more"
         case seenMessageId = "seen_message_id"
         case unreadCount = "unread_count"
@@ -273,6 +304,7 @@ struct ChatMessagePage: Decodable {
         items = try c.decodeIfPresent([ChatMessage].self, forKey: .items) ?? []
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
         working = try c.decodeIfPresent([String].self, forKey: .working) ?? []
+        drafts = (try c.decodeIfPresent([ChatDraft].self, forKey: .drafts) ?? []).filter { !$0.text.isEmpty }
         seenMessageId = try c.decodeIfPresent(Int.self, forKey: .seenMessageId)
         unreadCount = try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
         firstUnreadId = try c.decodeIfPresent(Int.self, forKey: .firstUnreadId)

@@ -16,6 +16,9 @@ final class ChatThreadModel: ObservableObject {
     @Published private(set) var pending: [ChatPendingMessage] = []
     @Published private(set) var hasMore = false
     @Published private(set) var working: [String] = []
+    /// The assistant's reply while it is being written, revealed a little at a time. Nil when
+    /// nothing is streaming; the finished reply arrives as an ordinary message and replaces it.
+    @Published private(set) var streaming: ChatDraft?
     @Published private(set) var seenMessageId: Int?
     @Published private(set) var firstUnreadId: Int?
     @Published private(set) var hasLoaded = false
@@ -33,6 +36,8 @@ final class ChatThreadModel: ObservableObject {
     private var isPolling = false
     private var failedPolls = 0
     private var lastReadId = 0
+    private var streamTarget: ChatDraft?
+    private var revealTask: Task<Void, Never>?
 
     init(conversationId: Int, conversation: ChatConversation? = nil) {
         self.conversationId = conversationId
@@ -126,8 +131,34 @@ final class ChatThreadModel: ObservableObject {
         }
     }
 
+    /// Poll about once a second while a reply streams, a little slower before its first words.
+    var pollInterval: Duration {
+        if streamTarget != nil { return .milliseconds(900) }
+        return .seconds(working.isEmpty ? 4 : 2)
+    }
+
+    private func stream(_ draft: ChatDraft?) {
+        streamTarget = draft
+        guard let draft else {
+            revealTask?.cancel()
+            revealTask = nil
+            if streaming != nil { streaming = nil }
+            return
+        }
+        guard revealTask == nil else { return }
+        revealTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let target = self.streamTarget else { return }
+                let next = ChatStream.advance(shown: self.streaming?.text ?? "", target: target.text)
+                if next != self.streaming?.text { self.streaming = ChatDraft(name: target.name, text: next) }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+        }
+    }
+
     private func apply(_ page: ChatMessagePage) {
         working = page.working
+        stream(page.drafts.first)
         if let seen = page.seenMessageId { seenMessageId = max(seen, seenMessageId ?? 0) }
         if let newest = messages.last(where: { $0.kind == .message }) { onActivity?(newest) }
     }
