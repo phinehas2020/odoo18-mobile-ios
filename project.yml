@@ -49,7 +49,7 @@ targets:
       properties:
         CFBundleDisplayName: Gristmill Notifications
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "18"
+        CFBundleVersion: "20"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
