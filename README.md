@@ -14,7 +14,7 @@ xcodegen generate
 
 ## Run
 - Set the development team in the project settings.
-- Configure the server URL and database on the login screen.
+- The app signs in to the Homestead Gristmill production server (`EnvironmentConfig.productionURL`, database `homestead-gristmill`), so staff only enter a username and password. To test against another server, hold the "Homestead Gristmill" title on the login screen for two seconds to show the server and database fields.
 - If multiple companies are returned, select the active company when prompted.
 
 ## Notes

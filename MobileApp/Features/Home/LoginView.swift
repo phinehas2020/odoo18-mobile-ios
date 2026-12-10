@@ -23,7 +23,11 @@ struct LoginView: View {
             .textContentType(.password)
             .focused($focusedField, equals: .password).submitLabel(.go)
             .onSubmit { if !viewModel.isLoading { login() } }
-        } header: { Text("Homestead Gristmill") }
+        } header: {
+          // Hidden way to point a test build at staging: hold the title for two seconds.
+          Text("Homestead Gristmill")
+            .onLongPressGesture(minimumDuration: 2) { showConnection = true }
+        }
         Section {
           if let error = viewModel.errorMessage {
             WorkplaceNotice(title: "Couldn’t sign in", message: error, symbol: "exclamationmark.circle", tint: WorkplaceTheme.danger)
@@ -36,8 +40,8 @@ struct LoginView: View {
             }.frame(minHeight: 44)
           }.disabled(viewModel.isLoading)
         }
-        Section {
-          DisclosureGroup("Connection settings", isExpanded: $showConnection) {
+        if showConnection || config.isCustomServer {
+          Section {
             TextField("Server URL", text: $serverURLText)
               .textInputAutocapitalization(.never).keyboardType(.URL).autocorrectionDisabled()
               .accessibilityLabel("Server URL")
@@ -47,8 +51,21 @@ struct LoginView: View {
               .textInputAutocapitalization(.never).autocorrectionDisabled()
               .focused($focusedField, equals: .database).submitLabel(.done)
               .onSubmit { focusedField = nil }
+            if config.isCustomServer {
+              Button("Use the Homestead Gristmill server") {
+                config.useProductionServer()
+                serverURLText = config.baseURL?.absoluteString ?? ""
+                showConnection = false
+              }
+            }
+          } header: {
+            Text("Connection settings")
+          } footer: {
+            Text(config.isCustomServer
+              ? "This device signs in to a server other than Homestead Gristmill."
+              : "Only change these to test against another server.")
           }
-        } footer: { if let host = config.baseURL?.host { Text(host) } }
+        }
       }
       .navigationTitle("Sign in")
       .navigationBarTitleDisplayMode(.inline)
@@ -62,7 +79,7 @@ struct LoginView: View {
       if serverURLText.isEmpty {
         serverURLText = config.baseURL?.absoluteString ?? ""
       }
-      if config.baseURL == nil { showConnection = true }
+      if config.isCustomServer { showConnection = true }
     }
     .sheet(isPresented: $viewModel.showCompanyPicker) {
       NavigationStack {
@@ -99,15 +116,22 @@ struct LoginView: View {
 
   private func login() {
     focusedField = nil
-    // Auto-fix URL scheme
-    var urlString = serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !urlString.lowercased().hasPrefix("http://") && !urlString.lowercased().hasPrefix("https://")
-    {
-      urlString = "https://" + urlString
-    }
-
-    if let url = URL(string: urlString) {
-      config.baseURL = url
+    // The server fields only apply when someone opened them on purpose.
+    if showConnection || config.isCustomServer {
+      var urlString = serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+      if urlString.isEmpty {
+        config.useProductionServer()
+      } else {
+        if !urlString.lowercased().hasPrefix("http://") && !urlString.lowercased().hasPrefix("https://") {
+          urlString = "https://" + urlString
+        }
+        if let url = URL(string: urlString), url.host != nil {
+          config.baseURL = url
+        }
+      }
+      if config.database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        config.database = EnvironmentConfig.productionDatabase
+      }
     }
     Task {
       await viewModel.submit(

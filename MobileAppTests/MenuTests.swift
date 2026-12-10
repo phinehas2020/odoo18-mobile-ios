@@ -19,6 +19,7 @@ final class MenuTests: XCTestCase {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let config = EnvironmentConfig(defaults: defaults)
+        config.baseURL = nil
         let provider = APIClientProvider(config: config, authStore: AuthStore())
         XCTAssertNil(provider.client)
         config.baseURL = URL(string: "https://example.com")!
@@ -31,6 +32,61 @@ final class MenuTests: XCTestCase {
         XCTAssertFalse(provider.client === first)
         config.baseURL = nil
         XCTAssertNil(provider.client)
+    }
+
+    @MainActor
+    func testFreshInstallUsesBuiltInProductionServer() {
+        let name = "startup-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let config = EnvironmentConfig(defaults: defaults)
+        XCTAssertEqual(config.baseURL, EnvironmentConfig.productionURL)
+        XCTAssertEqual(config.database, EnvironmentConfig.productionDatabase)
+        XCTAssertFalse(config.isCustomServer)
+        XCTAssertNotNil(APIClientProvider(config: config, authStore: AuthStore()).client)
+        XCTAssertNil(defaults.string(forKey: "server_url"), "The built-in server is not pinned in saved settings")
+    }
+
+    @MainActor
+    func testSavedProductionServerFollowsBuiltInValue() {
+        let name = "startup-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("https://Internal.HomesteadGristmill.com/", forKey: "server_url")
+        defaults.set("homestead-gristmill", forKey: "server_db")
+        let config = EnvironmentConfig(defaults: defaults)
+        XCTAssertFalse(config.isCustomServer)
+        XCTAssertNil(defaults.string(forKey: "server_url"))
+        XCTAssertNil(defaults.string(forKey: "server_db"))
+    }
+
+    @MainActor
+    func testSavedCustomServerIsKeptUntilReset() {
+        let name = "startup-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("https://staging.example.com", forKey: "server_url")
+        defaults.set("staging-db", forKey: "server_db")
+        let config = EnvironmentConfig(defaults: defaults)
+        XCTAssertEqual(config.baseURL, URL(string: "https://staging.example.com"))
+        XCTAssertEqual(config.database, "staging-db")
+        XCTAssertTrue(config.isCustomServer)
+        config.useProductionServer()
+        XCTAssertFalse(config.isCustomServer)
+        XCTAssertNil(defaults.string(forKey: "server_url"))
+        XCTAssertNil(defaults.string(forKey: "server_db"))
+    }
+
+    @MainActor
+    func testSavedServerWithoutDatabaseFallsBackToProductionDatabase() {
+        let name = "startup-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("https://internal.homesteadgristmill.com", forKey: "server_url")
+        defaults.set("", forKey: "server_db")
+        let config = EnvironmentConfig(defaults: defaults)
+        XCTAssertEqual(config.database, EnvironmentConfig.productionDatabase)
+        XCTAssertFalse(config.isCustomServer)
     }
 
     func testSharedModuleKeysHaveDistinctStableIdentities() throws {
