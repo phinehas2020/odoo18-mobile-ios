@@ -569,6 +569,56 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(sent.map { $0["emoji"] as? String }, ["👍", "✅"])
     }
 
+    @MainActor
+    func testMyMessageCanBeEditedForFifteenMinutesAndUnsentAnyTime() async throws {
+        var calls: [(String, String, [String: Any])] = []
+        MockURLProtocol.requestHandler = { request in
+            calls.append((request.httpMethod ?? "", request.url?.path ?? "", request.httpMethod == "PATCH" ? self.body(of: request) : [:]))
+            let removed = request.httpMethod == "DELETE"
+            let json = #"{"id":9,"kind":"message","text":"\#(removed ? "" : "Dock 3")","is_mine":true,"edited":\#(!removed),"removed":\#(removed)}"#
+            return self.respond(200, Data(json.utf8), for: request)
+        }
+        let sent = Date()
+        var mine = try decode(Self.message(9, "Dock 2", mine: true))
+        mine.date = sent
+        XCTAssertTrue(mine.canEdit(at: sent.addingTimeInterval(14 * 60 + 59)))
+        XCTAssertFalse(mine.canEdit(at: sent.addingTimeInterval(15 * 60)), "The window closes at fifteen minutes")
+        XCTAssertTrue(mine.canUnsend)
+        var theirs = try decode(Self.message(10, "Hello"))
+        theirs.date = sent
+        XCTAssertFalse(theirs.canEdit(at: sent))
+        XCTAssertFalse(theirs.canUnsend)
+
+        let model = ChatThreadModel(conversationId: 13)
+        let client = client()
+        let unchanged = await model.edit(mine, text: " Dock 2 ", client: client)
+        XCTAssertTrue(unchanged)
+        XCTAssertTrue(calls.isEmpty, "Saving the same text asks the server for nothing")
+        let saved = await model.edit(mine, text: " Dock 3 ", client: client)
+        XCTAssertTrue(saved)
+        XCTAssertEqual(calls.last?.0, "PATCH")
+        XCTAssertEqual(calls.last?.1, "/api/v1/chat/conversations/13/messages/9")
+        XCTAssertEqual(calls.last?.2["text"] as? String, "Dock 3")
+
+        var old = mine
+        old.date = Date().addingTimeInterval(-16 * 60)
+        let late = await model.edit(old, text: "Too late", client: client)
+        XCTAssertFalse(late)
+        XCTAssertEqual(calls.count, 1, "An edit after the window is not sent")
+        XCTAssertEqual(model.actionMessage, "Messages can only be edited for 15 minutes after they are sent.")
+
+        await model.delete(old, client: client)
+        XCTAssertEqual(calls.last?.0, "DELETE", "Unsending has no time limit")
+    }
+
+    func testReactionListNamesMeFirstAsYou() {
+        let fromServer = ChatReaction(emoji: "👍", count: 3, mine: true, names: ["Ben Stone", "Cara Field", "Anna Miller"])
+        XCTAssertEqual(fromServer.people(myName: "Cara Field"), ["You", "Ben Stone", "Anna Miller"])
+        let justTapped = ChatReaction.toggled([ChatReaction(emoji: "👍", count: 1, names: ["Ben Stone"])], emoji: "👍")[0]
+        XCTAssertEqual(justTapped.people(myName: "Cara Field"), ["You", "Ben Stone"])
+        XCTAssertEqual(ChatReaction(emoji: "🎉", count: 1, names: ["Ben Stone"]).people(myName: "Cara Field"), ["Ben Stone"])
+    }
+
     func testReactionsToggleLocallyAndAnyEmojiIsAccepted() {
         var reactions = [ChatReaction(emoji: "👍", count: 2, mine: false, names: ["Ben", "Anna"])]
         reactions = ChatReaction.toggled(reactions, emoji: "👍")

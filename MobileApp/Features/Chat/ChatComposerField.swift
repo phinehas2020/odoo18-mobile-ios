@@ -8,6 +8,8 @@ import UIKit
 struct ChatComposerField: UIViewRepresentable {
     @Binding var text: String
     var maxLines = 6
+    /// Change this to put the cursor in the box, at the end of the text, and open the keyboard.
+    var focusRequest = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -30,12 +32,20 @@ struct ChatComposerField: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
+        if context.coordinator.focusRequest != focusRequest {
+            context.coordinator.focusRequest = focusRequest
+            DispatchQueue.main.async {
+                view.becomeFirstResponder()
+                view.selectedRange = NSRange(location: (view.text as NSString).length, length: 0)
+            }
+        }
         guard view.text != text else { return }
         // The screen changed the text: sent, or a saved draft restored. Replacing it here also
         // drops whatever the keyboard was still about to insert.
         context.coordinator.applying = true
         if view.markedTextRange != nil { view.unmarkText() }
         view.text = text
+        view.selectedRange = NSRange(location: (text as NSString).length, length: 0)
         context.coordinator.applying = false
         view.invalidateIntrinsicContentSize()
     }
@@ -57,6 +67,7 @@ struct ChatComposerField: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ChatComposerField
         var applying = false
+        var focusRequest = 0
         init(_ parent: ChatComposerField) { self.parent = parent }
 
         func textViewDidChange(_ textView: UITextView) {

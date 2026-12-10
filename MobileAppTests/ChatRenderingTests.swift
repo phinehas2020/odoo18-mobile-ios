@@ -129,6 +129,16 @@ final class ChatRenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testWhoReactedSheetRenders() async throws {
+        let reactions = [
+            ChatReaction(emoji: "👍", count: 3, mine: true, names: ["Ben Stone", "Cara Field", "Anna Miller"]),
+            ChatReaction(emoji: "🚚", count: 1, names: ["Ben Stone"]),
+            ChatReaction(emoji: "🎉", count: 2, names: ["Anna Miller", "Ben Stone"]),
+        ]
+        try await capture(ChatReactionSheet(reactions: reactions, myName: "Cara Field", emoji: .constant("👍")) { _ in }, name: "reactions")
+    }
+
+    @MainActor
     func testEmojiKeyboardFieldOpensOnEmojiAndComposerGrowsThenStops() async throws {
         let field = ChatEmojiKeyboard.EmojiField()
         // The simulator always has the emoji keyboard; on a phone without it the standard one opens.

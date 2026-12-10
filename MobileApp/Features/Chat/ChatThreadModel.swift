@@ -393,12 +393,33 @@ final class ChatThreadModel: ObservableObject {
         messages[index].reactions = reactions
     }
 
+    /// Saves new text for one of my messages. False when it could not be saved.
+    func edit(_ message: ChatMessage, text: String, client: APIClient) async -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard text != message.text else { return true }
+        guard message.canEdit() else {
+            actionMessage = "Messages can only be edited for 15 minutes after they are sent."
+            return false
+        }
+        do {
+            let updated: ChatMessage = try await client.send(Endpoint(
+                path: ChatAPI.message(conversationId, message.id), method: "PATCH",
+                body: try DateCoding.encoder.encode(ChatEditRequest(text: text))))
+            merge([updated])
+            return true
+        } catch {
+            actionMessage = ChatAPI.message(for: error, fallback: "Couldn’t save your edit.")
+            return false
+        }
+    }
+
     func delete(_ message: ChatMessage, client: APIClient) async {
         do {
             let updated: ChatMessage = try await client.send(Endpoint(path: ChatAPI.message(conversationId, message.id), method: "DELETE"))
             merge([updated])
         } catch {
-            actionMessage = ChatAPI.message(for: error, fallback: "Couldn’t remove this message.")
+            actionMessage = ChatAPI.message(for: error, fallback: "Couldn’t unsend this message.")
         }
     }
 

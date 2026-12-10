@@ -54,14 +54,15 @@ struct ChatCappedWidth: Layout {
 /// The reactions under a message: one chip per emoji with its count, then a chip to add another.
 struct ChatReactionBar: View {
     let reactions: [ChatReaction]
-    let react: (String) -> Void
+    /// Tapping a reaction shows who it is from.
+    let show: (String) -> Void
     let addReaction: () -> Void
     @ScaledMetric(relativeTo: .footnote) private var chipHeight: CGFloat = 30
 
     var body: some View {
         ChatFlowLayout(spacing: 6) {
             ForEach(reactions) { reaction in
-                Button { react(reaction.emoji) } label: {
+                Button { show(reaction.emoji) } label: {
                     HStack(spacing: 5) {
                         Text(reaction.emoji).font(.subheadline)
                         Text("\(reaction.count)")
@@ -77,7 +78,7 @@ struct ChatReactionBar: View {
                 }
                 .buttonStyle(ChatChipStyle())
                 .accessibilityLabel(label(for: reaction))
-                .accessibilityHint(reaction.mine ? "Removes your reaction" : "Adds your reaction")
+                .accessibilityHint("Shows who reacted")
                 .accessibilityAddTraits(reaction.mine ? .isSelected : [])
             }
             Button(action: addReaction) {
@@ -225,5 +226,75 @@ struct ChatTypingDots: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Color(uiColor: .secondarySystemFill), in: Capsule())
         .accessibilityHidden(true)
+    }
+}
+
+
+/// Who reacted to a message, one emoji at a time, with a way to add or take back my own.
+struct ChatReactionSheet: View {
+    let reactions: [ChatReaction]
+    let myName: String?
+    @Binding var emoji: String
+    let toggle: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var current: ChatReaction? { reactions.first { $0.emoji == emoji } ?? reactions.first }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(reactions) { reaction in
+                            let selected = reaction.emoji == current?.emoji
+                            Button { emoji = reaction.emoji } label: {
+                                HStack(spacing: 5) {
+                                    Text(reaction.emoji).font(.title3)
+                                    Text("\(reaction.count)").font(.subheadline.weight(.semibold)).monospacedDigit()
+                                        .foregroundStyle(selected ? WorkplaceTheme.accent : Color.secondary)
+                                }
+                                .padding(.horizontal, 12).frame(minHeight: 40)
+                                .background(selected ? WorkplaceTheme.accent.opacity(0.14) : Color(uiColor: .secondarySystemFill), in: Capsule())
+                                .overlay { Capsule().strokeBorder(selected ? WorkplaceTheme.accent.opacity(0.55) : Color.clear, lineWidth: 1) }
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(ChatChipStyle())
+                            .accessibilityLabel("\(reaction.emoji), \(reaction.count)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier("reactions.tab.\(reaction.emoji)")
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                }
+                Divider()
+                if let current {
+                    List {
+                        ForEach(Array(current.people(myName: myName).enumerated()), id: \.offset) { _, name in
+                            HStack(spacing: 12) {
+                                Text(current.emoji).font(.title3)
+                                Text(name).font(.body)
+                                Spacer(minLength: 0)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                        Section {
+                            Button { toggle(current.emoji) } label: {
+                                Label(current.mine ? "Remove my \(current.emoji)" : "React with \(current.emoji) too",
+                                      systemImage: current.mine ? "minus.circle" : "plus.circle")
+                            }
+                            .tint(current.mine ? WorkplaceTheme.danger : WorkplaceTheme.accent)
+                            .accessibilityIdentifier("reactions.toggle")
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("Reactions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .onChange(of: reactions.isEmpty) { _, empty in if empty { dismiss() } }
     }
 }

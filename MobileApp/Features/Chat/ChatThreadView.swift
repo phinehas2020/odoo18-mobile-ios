@@ -25,6 +25,14 @@ struct ChatThreadView: View {
     @State private var tracker = ChatScrollTracker()
     @State private var reactionTargetId: Int?
     @State private var pickingEmoji = false
+    /// The message being edited; the message box holds its text until it is saved or cancelled.
+    @State private var editing: ChatMessage?
+    @State private var draftBeforeEditing = ""
+    @State private var savingEdit = false
+    @State private var composerFocus = 0
+    /// The message whose reactions are listed, and the emoji shown first.
+    @State private var reactionListId: Int?
+    @State private var reactionListEmoji = ""
 
     static let quickReactions = ["👍", "❤️", "😂", "🎉", "✅", "👀"]
     static let maxPhotos = 4
@@ -93,11 +101,20 @@ struct ChatThreadView: View {
             ChatCameraPicker { image in addPhoto(image) }.ignoresSafeArea()
         }
         .quickLookPreview($preview)
-        .confirmationDialog("Remove this message?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible, presenting: pendingDelete) { message in
-            Button("Remove for everyone", role: .destructive) { act { await model.delete(message, client: $0) } }
-            Button("Cancel", role: .cancel) {}
+        .sheet(isPresented: Binding(get: { reactionListId != nil }, set: { if !$0 { reactionListId = nil } })) {
+            let message = model.messages.first { $0.id == reactionListId }
+            ChatReactionSheet(reactions: message?.reactions ?? [], myName: store.me?.name, emoji: $reactionListEmoji) { emoji in
+                if let message { react(emoji, to: message) }
+            }
         }
+        .confirmationDialog("Unsend this message?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible, presenting: pendingDelete) { message in
+            Button("Unsend for everyone", role: .destructive) {
+                if editing?.id == message.id { cancelEditing() }
+                act { await model.delete(message, client: $0) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in Text("It is removed for everyone in this conversation.") }
         .alert("Something went wrong", isPresented: Binding(get: { model.actionMessage != nil }, set: { if !$0 { model.actionMessage = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(model.actionMessage ?? "") }
@@ -122,7 +139,9 @@ struct ChatThreadView: View {
         }
         .onDisappear {
             if ChatPresence.activeConversationId == conversationId { ChatPresence.activeConversationId = nil }
-            store.drafts[conversationId] = draft.isEmpty ? nil : draft
+            // Half-made edits are not kept as a draft; what was being written before is.
+            let unsent = editing == nil ? draft : draftBeforeEditing
+            store.drafts[conversationId] = unsent.isEmpty ? nil : unsent
         }
     }
 
@@ -235,7 +254,7 @@ struct ChatThreadView: View {
                     seen: message.isMine && message.id == model.lastMessageId && (model.seenMessageId ?? 0) >= message.id,
                     opening: openingAttachment,
                     stream: message.id == model.revealingMessageId ? model.stream : nil,
-                    react: { emoji in react(emoji, to: message) },
+                    showReaction: { emoji in reactionListEmoji = emoji; reactionListId = message.id },
                     addReaction: { pickEmoji(for: message) },
                     open: { attachment in openAttachment(attachment) }
                 )
@@ -268,9 +287,12 @@ struct ChatThreadView: View {
             if !message.text.isEmpty {
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy text", systemImage: "doc.on.doc") }
             }
-            if message.isMine {
+            if message.canEdit() {
+                Button { startEditing(message) } label: { Label("Edit", systemImage: "pencil") }
+            }
+            if message.canUnsend {
                 Divider()
-                Button(role: .destructive) { pendingDelete = message } label: { Label("Remove message", systemImage: "trash") }
+                Button(role: .destructive) { pendingDelete = message } label: { Label("Unsend", systemImage: "arrow.uturn.backward.circle") }
             }
         }
     }
@@ -280,6 +302,32 @@ struct ChatThreadView: View {
         if addOnly, message.reactions.contains(where: { $0.emoji == emoji && $0.mine }) { return }
         Haptics.play(.selection)
         act { await model.toggleReaction(emoji, on: message, client: $0) }
+    }
+
+    private func startEditing(_ message: ChatMessage) {
+        if editing == nil { draftBeforeEditing = draft }
+        editing = message
+        draft = message.text
+        composerFocus += 1
+    }
+
+    private func cancelEditing() {
+        editing = nil
+        draft = draftBeforeEditing
+        draftBeforeEditing = ""
+    }
+
+    private func saveEdit() {
+        guard let message = editing, canSend, !savingEdit, let client = apiProvider.client else { return }
+        let text = draft
+        savingEdit = true
+        Haptics.play(.tap)
+        Task {
+            let saved = await model.edit(message, text: text, client: client)
+            savingEdit = false
+            // If it could not be saved the text stays in the box, unless its time has run out.
+            if saved || !message.canEdit() { cancelEditing() }
+        }
     }
 
     /// Opens the emoji keyboard to react with any emoji. From a menu, wait for the menu to close first.
@@ -368,7 +416,23 @@ struct ChatThreadView: View {
 
     private var composer: some View {
         VStack(spacing: 0) {
-            if !uploads.isEmpty {
+            if editing != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil").font(.footnote.weight(.semibold)).foregroundStyle(WorkplaceTheme.accent)
+                    Text("Editing message").font(.footnote.weight(.semibold))
+                    Spacer(minLength: 0)
+                    Button { cancelEditing() } label: {
+                        Image(systemName: "xmark.circle.fill").font(.title3)
+                            .symbolRenderingMode(.hierarchical).foregroundStyle(.secondary)
+                            .frame(minWidth: 40, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Cancel editing")
+                }
+                .padding(.leading, 16).padding(.trailing, 8).padding(.top, 6)
+                .transition(.opacity)
+            }
+            if !uploads.isEmpty, editing == nil {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(uploads) { photo in
@@ -394,6 +458,7 @@ struct ChatThreadView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
+                if editing == nil {
                 Menu {
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
                         Button { showingCamera = true } label: { Label("Take photo", systemImage: "camera") }
@@ -409,8 +474,9 @@ struct ChatThreadView: View {
                 }
                 .disabled(uploads.count >= Self.maxPhotos)
                 .accessibilityLabel("Add a photo")
+                }
 
-                ChatComposerField(text: $draft)
+                ChatComposerField(text: $draft, focusRequest: composerFocus)
                     .accessibilityLabel(placeholder)
                     .background(alignment: .topLeading) {
                         if draft.isEmpty {
@@ -424,8 +490,8 @@ struct ChatThreadView: View {
                     .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay { RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color(uiColor: .separator).opacity(0.6), lineWidth: 0.5) }
 
-                Button { send() } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold))
+                Button { if editing != nil { saveEdit() } else { send() } } label: {
+                    Image(systemName: editing != nil ? "checkmark" : "arrow.up").font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 34, height: 34)
                         .background(canSend ? WorkplaceTheme.buttonFill : Color(uiColor: .systemGray3), in: Circle())
@@ -433,23 +499,26 @@ struct ChatThreadView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(ChatChipStyle())
-                .disabled(!canSend)
+                .disabled(!canSend || savingEdit)
                 .animation(.snappy(duration: 0.15), value: canSend)
-                .accessibilityLabel("Send")
+                .accessibilityLabel(editing != nil ? "Save edit" : "Send")
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
         }
         .animation(.snappy(duration: 0.2), value: uploads.isEmpty)
+        .animation(.snappy(duration: 0.2), value: editing?.id)
     }
 
     private var placeholder: String { conversation.map { "Message \($0.title)" } ?? "Message" }
 
     private var canSend: Bool {
-        apiProvider.client != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploads.isEmpty)
+        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if editing != nil { return apiProvider.client != nil && hasText }
+        return apiProvider.client != nil && (hasText || !uploads.isEmpty)
     }
 
     private func send() {
-        guard canSend, let client = apiProvider.client else { return }
+        guard editing == nil, canSend, let client = apiProvider.client else { return }
         let text = draft
         let files = uploads.map(\.upload)
         draft = ""
@@ -617,7 +686,7 @@ struct ChatMessageRow: View {
     var opening: Int? = nil
     /// Set while this reply is still being typed out: the text comes from here until it is complete.
     var stream: ChatStreamModel? = nil
-    var react: (String) -> Void = { _ in }
+    var showReaction: (String) -> Void = { _ in }
     var addReaction: () -> Void = {}
     var open: (ChatAttachment) -> Void = { _ in }
 
@@ -626,7 +695,7 @@ struct ChatMessageRow: View {
     var body: some View {
         ChatRowFrame(name: authorName, isBot: message.author?.isBot ?? false, date: message.date, showsHeader: showsHeader) {
             if message.removed {
-                Text("This message was removed.").font(.body).italic().foregroundStyle(.secondary)
+                Text(message.isMine ? "You unsent a message." : "This message was unsent.").font(.body).italic().foregroundStyle(.secondary)
             } else {
                 if let stream {
                     ChatStreamText(stream: stream)
@@ -644,7 +713,7 @@ struct ChatMessageRow: View {
                 }
                 if message.edited { Text("Edited").font(.caption2).foregroundStyle(.secondary) }
                 if !message.reactions.isEmpty {
-                    ChatReactionBar(reactions: message.reactions, react: react, addReaction: addReaction)
+                    ChatReactionBar(reactions: message.reactions, show: showReaction, addReaction: addReaction)
                         .padding(.top, 2)
                 }
                 if seen { Text("Seen").font(.caption2).foregroundStyle(.secondary) }

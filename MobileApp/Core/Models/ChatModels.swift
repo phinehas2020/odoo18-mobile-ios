@@ -411,6 +411,36 @@ struct ChatSendRequest: Encodable {
     }
 }
 
+struct ChatEditRequest: Encodable {
+    let text: String
+}
+
+extension ChatMessage {
+    /// How long after sending a message its text can still be changed.
+    static let editWindow: TimeInterval = 15 * 60
+
+    /// My own written messages can be edited for a while after they are sent.
+    func canEdit(at now: Date = Date()) -> Bool {
+        guard isMine, kind == .message, !removed, !text.isEmpty, let date else { return false }
+        return now.timeIntervalSince(date) < Self.editWindow
+    }
+
+    /// My own messages can be unsent at any time.
+    var canUnsend: Bool { isMine && kind == .message && !removed }
+}
+
+extension ChatReaction {
+    /// Who reacted, with me first as "You". `myName` is how the server lists me.
+    func people(myName: String?) -> [String] {
+        var others = names
+        if mine {
+            if let index = others.firstIndex(of: "You") { others.remove(at: index) }
+            else if let myName, let index = others.firstIndex(of: myName) { others.remove(at: index) }
+        }
+        return (mine ? ["You"] : []) + others
+    }
+}
+
 struct ChatReactionRequest: Encodable {
     let emoji: String
     let add: Bool
