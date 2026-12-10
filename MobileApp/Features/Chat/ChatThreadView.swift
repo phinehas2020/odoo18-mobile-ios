@@ -22,9 +22,11 @@ struct ChatThreadView: View {
     @State private var preview: URL?
     @State private var openingAttachment: Int?
     @State private var pendingDelete: ChatMessage?
-    @FocusState private var composing: Bool
+    @State private var tracker = ChatScrollTracker()
+    @State private var reactionTargetId: Int?
+    @State private var pickingEmoji = false
 
-    static let quickReactions = ["👍", "✅", "❤️", "😂", "👀"]
+    static let quickReactions = ["👍", "❤️", "😂", "🎉", "✅", "👀"]
     static let maxPhotos = 4
 
     init(conversationId: Int, initial: ChatConversation? = nil) {
@@ -44,9 +46,18 @@ struct ChatThreadView: View {
                 .onChange(of: model.rows.last?.id) { _, _ in
                     if atBottom { scrollToBottom(proxy) }
                 }
-                .onChange(of: model.working) { _, working in
-                    if atBottom, !working.isEmpty { scrollToBottom(proxy) }
+                .onReceive(model.stream.$text) { _ in
+                    // Keep the newest words in view, but never pull someone back who scrolled up to read.
+                    if atBottom { follow(proxy) }
                 }
+        }
+        .background {
+            ChatEmojiKeyboard(isActive: $pickingEmoji) { emoji in
+                if let message = model.messages.first(where: { $0.id == reactionTargetId }) { react(emoji, to: message, addOnly: true) }
+            }
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .workplaceScreen()
         .navigationTitle(title)
@@ -129,40 +140,33 @@ struct ChatThreadView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header(proxy)
-                ForEach(model.rows) { row in
-                    rowView(row).id(row.id)
+                ForEach(model.rows) { item in
+                    rowView(item.row).id(item.id)
                 }
-                if let streaming = model.streaming, !streaming.text.isEmpty {
-                    // The reply as it is written. The finished message takes its place.
-                    ChatMessageRow(
-                        message: ChatMessage(id: -1, text: streaming.text,
-                                             author: ChatPerson(partnerId: -1, name: streaming.name, isBot: true)),
-                        showsHeader: true, markdown: true)
-                    .id("streaming")
-                    .accessibilityLabel("\(streaming.name) is writing a reply")
-                } else if !model.working.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(ChatFormat.working(model.working)).font(.subheadline).foregroundStyle(.secondary)
+                Color.clear.frame(height: 10).id("bottom")
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { bottom in
+                        tracker.contentBottom = bottom
+                        refreshAtBottom()
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .accessibilityElement(children: .combine)
-                    .id("working")
-                }
-                Color.clear.frame(height: 8).id("bottom")
-                    .onAppear { atBottom = true; newBelow = false }
-                    .onDisappear { atBottom = false }
+                    .onDisappear {
+                        tracker.contentBottom = .infinity
+                        refreshAtBottom()
+                    }
             }
             .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
         .defaultScrollAnchor(.bottom)
-        .onChange(of: model.streaming?.text) { _, _ in
-            // Keep the newest words in view, but never pull someone back who scrolled up to read.
-            if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-        }
+        .modifier(ChatEndScrolling(tracker: tracker))
         .scrollDismissesKeyboard(.interactively)
         .background(Color(uiColor: .systemBackground))
+    }
+
+    /// Whether the end of the conversation is in view, measured against the top of the composer.
+    private func refreshAtBottom() {
+        let now = tracker.isAtBottom
+        if now != atBottom { atBottom = now }
+        if now, newBelow { newBelow = false }
     }
 
     @ViewBuilder private func header(_ proxy: ScrollViewProxy) -> some View {
@@ -230,13 +234,20 @@ struct ChatThreadView: View {
                     message: message, showsHeader: showsHeader, markdown: model.rendersMarkdown(message),
                     seen: message.isMine && message.id == model.lastMessageId && (model.seenMessageId ?? 0) >= message.id,
                     opening: openingAttachment,
-                    react: { emoji in Haptics.play(.selection); act { await model.toggleReaction(emoji, on: message, client: $0) } },
+                    stream: message.id == model.revealingMessageId ? model.stream : nil,
+                    react: { emoji in react(emoji, to: message) },
+                    addReaction: { pickEmoji(for: message) },
                     open: { attachment in openAttachment(attachment) }
                 )
+                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .contextMenu { messageMenu(message) }
             }
-        case .pending(let pending):
-            ChatPendingRow(pending: pending,
+        case .activity(let name, let writing):
+            // Dots while the assistant prepares, then the reply as it is written. The finished
+            // message takes over this same row.
+            ChatActivityRow(name: name, stream: writing ? model.stream : nil)
+        case .pending(let pending, let showsHeader):
+            ChatPendingRow(pending: pending, name: store.me?.name ?? "You", showsHeader: showsHeader,
                            retry: { act { await model.retry(pending, client: $0) } },
                            discard: { model.discard(pending) })
         }
@@ -244,11 +255,16 @@ struct ChatThreadView: View {
 
     @ViewBuilder private func messageMenu(_ message: ChatMessage) -> some View {
         if !message.removed {
+            // A row of quick reactions, as pictures so the menu shows them in color.
             ControlGroup {
                 ForEach(Self.quickReactions, id: \.self) { emoji in
-                    Button(emoji) { act { await model.toggleReaction(emoji, on: message, client: $0) } }
+                    Button { react(emoji, to: message) } label: {
+                        Label { Text(emoji) } icon: { Image(uiImage: ChatEmojiImage.image(emoji)) }
+                    }
                 }
             }
+            .controlGroupStyle(.palette)
+            Button { pickEmoji(for: message, after: .milliseconds(450)) } label: { Label("More reactions…", systemImage: "face.smiling") }
             if !message.text.isEmpty {
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy text", systemImage: "doc.on.doc") }
             }
@@ -259,21 +275,63 @@ struct ChatThreadView: View {
         }
     }
 
-    @ViewBuilder private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
-        if newBelow && !atBottom {
-            Button { scrollToBottom(proxy) } label: {
-                Label("New messages", systemImage: "arrow.down").font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .foregroundStyle(.white).background(WorkplaceTheme.buttonFill, in: Capsule())
-            }
-            .padding(.bottom, 8)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+    private func react(_ emoji: String, to message: ChatMessage, addOnly: Bool = false) {
+        // Choosing an emoji I already used, from the keyboard, should not take it away.
+        if addOnly, message.reactions.contains(where: { $0.emoji == emoji && $0.mine }) { return }
+        Haptics.play(.selection)
+        act { await model.toggleReaction(emoji, on: message, client: $0) }
+    }
+
+    /// Opens the emoji keyboard to react with any emoji. From a menu, wait for the menu to close first.
+    private func pickEmoji(for message: ChatMessage, after delay: Duration = .zero) {
+        reactionTargetId = message.id
+        Task {
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            pickingEmoji = true
         }
+    }
+
+    @ViewBuilder private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
+        ZStack {
+            if !atBottom {
+                Button { scrollToBottom(proxy) } label: {
+                    if newBelow {
+                        Label("New messages", systemImage: "arrow.down").font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .foregroundStyle(.white).background(WorkplaceTheme.buttonFill, in: Capsule())
+                    } else {
+                        Image(systemName: "chevron.down").font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, height: 38)
+                            .background(.regularMaterial, in: Circle())
+                            .overlay { Circle().strokeBorder(Color(uiColor: .separator).opacity(0.5), lineWidth: 0.5) }
+                    }
+                }
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                .frame(maxWidth: .infinity, alignment: newBelow ? .center : .trailing)
+                .padding(.horizontal, 14).padding(.bottom, 10)
+                .accessibilityLabel(newBelow ? "New messages, go to the latest" : "Go to the latest message")
+                .transition(.scale(scale: 0.8).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.2), value: atBottom)
+        .animation(.snappy(duration: 0.2), value: newBelow)
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         newBelow = false
-        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+        if let toEnd = tracker.scrollToEnd {
+            toEnd(true)
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+    }
+
+    /// Stays with the newest line without animating, once the new text has been laid out.
+    private func follow(_ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            if let toEnd = tracker.scrollToEnd { toEnd(false) } else { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
     }
 
     // MARK: Composer
@@ -289,7 +347,7 @@ struct ChatThreadView: View {
             }
             Divider()
             if model.canPost {
-                composer(proxy)
+                composer
             } else {
                 Button { act { await model.join(client: $0) } } label: {
                     if model.busy { ProgressView().frame(maxWidth: .infinity) } else { Text("Join \(title)").frame(maxWidth: .infinity) }
@@ -300,29 +358,39 @@ struct ChatThreadView: View {
             }
         }
         .background(.bar)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+            // The keyboard opened or the message box grew a line: stay with the newest message.
+            let wasAtBottom = atBottom
+            tracker.barTop = top
+            if wasAtBottom { follow(proxy) } else { refreshAtBottom() }
+        }
     }
 
-    private func composer(_ proxy: ScrollViewProxy) -> some View {
-        VStack(spacing: 8) {
+    private var composer: some View {
+        VStack(spacing: 0) {
             if !uploads.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         ForEach(uploads) { photo in
                             Image(uiImage: photo.thumbnail)
                                 .resizable().scaledToFill()
-                                .frame(width: 64, height: 64)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .frame(width: 68, height: 68)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(uiColor: .separator).opacity(0.5), lineWidth: 0.5) }
                                 .overlay(alignment: .topTrailing) {
-                                    Button { uploads.removeAll { $0.id == photo.id } } label: {
+                                    Button { withAnimation(.snappy(duration: 0.2)) { uploads.removeAll { $0.id == photo.id } } } label: {
                                         Image(systemName: "xmark.circle.fill").font(.title3)
                                             .symbolRenderingMode(.palette).foregroundStyle(Color.white, Color.black.opacity(0.6))
+                                            .frame(width: 32, height: 32, alignment: .topTrailing)
+                                            .contentShape(Rectangle())
                                     }
-                                    .offset(x: 6, y: -6)
+                                    .offset(x: 7, y: -7)
                                     .accessibilityLabel("Remove photo")
                                 }
+                                .transition(.scale(scale: 0.8).combined(with: .opacity))
                         }
                     }
-                    .padding(.horizontal, 16).padding(.top, 8)
+                    .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
@@ -332,28 +400,49 @@ struct ChatThreadView: View {
                     }
                     Button { pickerItems = []; showingPicker = true } label: { Label("Choose photos", systemImage: "photo.on.rectangle") }
                 } label: {
-                    Image(systemName: "plus.circle.fill").font(.system(size: 28)).symbolRenderingMode(.hierarchical)
+                    Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(uploads.count >= Self.maxPhotos ? Color.secondary.opacity(0.5) : Color.secondary)
+                        .frame(width: 34, height: 34)
+                        .background(Color(uiColor: .secondarySystemFill), in: Circle())
                         .frame(minWidth: 40, minHeight: 40)
+                        .contentShape(Rectangle())
                 }
                 .disabled(uploads.count >= Self.maxPhotos)
                 .accessibilityLabel("Add a photo")
 
-                TextField(conversation.map { "Message \($0.title)" } ?? "Message", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .focused($composing)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                ChatComposerField(text: $draft)
+                    .accessibilityLabel(placeholder)
+                    .background(alignment: .topLeading) {
+                        if draft.isEmpty {
+                            Text(placeholder)
+                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .lineLimit(1)
+                                .padding(.horizontal, 12).padding(.vertical, 9)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay { RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color(uiColor: .separator).opacity(0.6), lineWidth: 0.5) }
 
                 Button { send() } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
+                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(canSend ? WorkplaceTheme.buttonFill : Color(uiColor: .systemGray3), in: Circle())
                         .frame(minWidth: 40, minHeight: 40)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(ChatChipStyle())
                 .disabled(!canSend)
+                .animation(.snappy(duration: 0.15), value: canSend)
                 .accessibilityLabel("Send")
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, 10).padding(.vertical, 8)
         }
+        .animation(.snappy(duration: 0.2), value: uploads.isEmpty)
     }
+
+    private var placeholder: String { conversation.map { "Message \($0.title)" } ?? "Message" }
 
     private var canSend: Bool {
         apiProvider.client != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploads.isEmpty)
@@ -368,6 +457,7 @@ struct ChatThreadView: View {
         store.drafts[conversationId] = nil
         Haptics.play(.tap)
         // Sending always returns to the newest message; the row change triggers the scroll.
+        tracker.contentBottom = 0
         atBottom = true
         newBelow = false
         Task { await model.send(text: text, uploads: files, client: client) }
@@ -431,119 +521,235 @@ struct ChatDivider: View {
     }
 }
 
+/// Where the end of the conversation and the top of the composer are on screen. Updated while
+/// scrolling without redrawing anything; the screen only hears about it when the answer flips.
+final class ChatScrollTracker {
+    var contentBottom: CGFloat = 0
+    var barTop: CGFloat = .infinity
+    /// A little slack, so a line of new text arriving does not count as having scrolled away.
+    var isAtBottom: Bool { contentBottom <= barTop + 44 }
+    /// Scrolls to the very end, animated or not. Set on iOS 18 and later, where the scroll view can
+    /// be sent to its edge directly; that also works across a long reply that is not laid out yet,
+    /// where scrolling to a row can stop short.
+    var scrollToEnd: ((Bool) -> Void)?
+}
+
+struct ChatEndScrolling: ViewModifier {
+    let tracker: ChatScrollTracker
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) { content.modifier(Edge(tracker: tracker)) } else { content }
+    }
+
+    @available(iOS 18.0, *)
+    private struct Edge: ViewModifier {
+        let tracker: ChatScrollTracker
+        @State private var position = ScrollPosition(edge: .bottom)
+
+        func body(content: Content) -> some View {
+            content
+                .scrollPosition($position)
+                .onAppear {
+                    tracker.scrollToEnd = { animated in
+                        if animated {
+                            withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+                        } else {
+                            position.scrollTo(edge: .bottom)
+                        }
+                    }
+                }
+        }
+    }
+}
+
+/// The shape every line of a conversation shares: avatar or gutter, name line, then the content.
+struct ChatRowFrame<Content: View>: View {
+    let name: String
+    var isBot = false
+    var date: Date? = nil
+    var showsHeader = true
+    @ViewBuilder var content: Content
+    @ScaledMetric(relativeTo: .body) private var gutter: CGFloat = 36
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if showsHeader {
+                ChatAvatar(name: name, symbol: isBot ? "sparkles" : nil, isBot: isBot)
+            } else {
+                Color.clear.frame(width: gutter, height: 1)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                if showsHeader {
+                    // With very large text there is not room for everything: the time goes first,
+                    // then the Assistant tag. The name is never squeezed out by them.
+                    ViewThatFits(in: .horizontal) {
+                        header(tag: true, time: true)
+                        header(tag: true, time: false)
+                        header(tag: false, time: false)
+                    }
+                }
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, showsHeader ? 10 : 3)
+        .padding(.bottom, 3)
+    }
+
+    private func header(tag: Bool, time: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                .fixedSize(horizontal: tag, vertical: false)
+            if isBot, tag { StatusChip(text: "Assistant").fixedSize() }
+            if let date, time {
+                Text(ChatFormat.time(date)).font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            }
+        }
+    }
+}
+
 struct ChatMessageRow: View {
     let message: ChatMessage
     let showsHeader: Bool
     var markdown = false
     var seen = false
     var opening: Int? = nil
+    /// Set while this reply is still being typed out: the text comes from here until it is complete.
+    var stream: ChatStreamModel? = nil
     var react: (String) -> Void = { _ in }
+    var addReaction: () -> Void = {}
     var open: (ChatAttachment) -> Void = { _ in }
-    @ScaledMetric(relativeTo: .body) private var gutter: CGFloat = 36
 
     private var authorName: String { message.author?.name ?? "Unknown" }
-    private var isBot: Bool { message.author?.isBot ?? false }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            if showsHeader {
-                ChatAvatar(name: authorName, symbol: isBot ? "sparkles" : nil, isBot: isBot)
+        ChatRowFrame(name: authorName, isBot: message.author?.isBot ?? false, date: message.date, showsHeader: showsHeader) {
+            if message.removed {
+                Text("This message was removed.").font(.body).italic().foregroundStyle(.secondary)
             } else {
-                Color.clear.frame(width: gutter, height: 1)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                if showsHeader {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(authorName).font(.subheadline.weight(.semibold))
-                        if isBot { StatusChip(text: "Assistant") }
-                        if let date = message.date {
-                            Text(ChatFormat.time(date)).font(.caption).foregroundStyle(.secondary)
-                        }
+                if let stream {
+                    ChatStreamText(stream: stream)
+                } else if !message.text.isEmpty {
+                    if markdown {
+                        ChatMarkdownView(message.text)
+                    } else {
+                        Text(ChatFormat.attributed(message.text, markdown: false))
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if message.removed {
-                    Text("This message was removed.").font(.body).italic().foregroundStyle(.secondary)
-                } else {
-                    if !message.text.isEmpty {
-                        if markdown {
-                            ChatMarkdownView(message.text)
-                        } else {
-                            Text(ChatFormat.attributed(message.text, markdown: false))
-                                .font(.body)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    ForEach(message.attachments) { attachment in
-                        ChatAttachmentView(attachment: attachment, opening: opening == attachment.id) { open(attachment) }
-                    }
-                    if message.edited { Text("Edited").font(.caption2).foregroundStyle(.secondary) }
-                    if !message.reactions.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(message.reactions) { reaction in
-                                Button { react(reaction.emoji) } label: {
-                                    Text("\(reaction.emoji) \(reaction.count)")
-                                        .font(.footnote.weight(.medium)).monospacedDigit()
-                                        .padding(.horizontal, 9).padding(.vertical, 5)
-                                        .foregroundStyle(reaction.mine ? WorkplaceTheme.accent : Color.primary)
-                                        .background((reaction.mine ? WorkplaceTheme.accent : Color.secondary).opacity(0.14), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(reaction.emoji), \(reaction.count), \(reaction.names.joined(separator: ", "))")
-                                .accessibilityHint(reaction.mine ? "Removes your reaction" : "Adds your reaction")
-                            }
-                        }
+                ForEach(message.attachments) { attachment in
+                    ChatAttachmentView(attachment: attachment, opening: opening == attachment.id) { open(attachment) }
+                }
+                if message.edited { Text("Edited").font(.caption2).foregroundStyle(.secondary) }
+                if !message.reactions.isEmpty {
+                    ChatReactionBar(reactions: message.reactions, react: react, addReaction: addReaction)
                         .padding(.top, 2)
-                    }
-                    if seen { Text("Seen").font(.caption2).foregroundStyle(.secondary) }
                 }
+                if seen { Text("Seen").font(.caption2).foregroundStyle(.secondary) }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, showsHeader ? 10 : 2)
-        .padding(.bottom, 2)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
     }
 }
 
-struct ChatPendingRow: View {
-    let pending: ChatPendingMessage
-    let retry: () -> Void
-    let discard: () -> Void
-    @ScaledMetric(relativeTo: .body) private var gutter: CGFloat = 36
+/// An assistant that is preparing a reply (dots) or writing one (the words so far).
+struct ChatActivityRow: View {
+    let name: String
+    var stream: ChatStreamModel? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Color.clear.frame(width: gutter, height: 1)
-            VStack(alignment: .leading, spacing: 4) {
+        ChatRowFrame(name: name, isBot: true) {
+            if let stream {
+                ChatStreamText(stream: stream)
+            } else {
+                ChatTypingDots()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(stream == nil ? "\(name) is working on it" : "\(name) is writing a reply")
+    }
+}
+
+/// The part of a reply revealed so far. Only this view redraws as the words arrive.
+struct ChatStreamText: View {
+    @ObservedObject var stream: ChatStreamModel
+
+    var body: some View {
+        let text = ChatMarkdown.settled(stream.text)
+        if text.isEmpty {
+            ChatTypingDots()
+        } else {
+            ChatMarkdownView(text, remembered: false)
+        }
+    }
+}
+
+/// A message on its way to the server, shown where and how it will appear once it is there.
+struct ChatPendingRow: View {
+    let pending: ChatPendingMessage
+    var name = "You"
+    var showsHeader = false
+    let retry: () -> Void
+    let discard: () -> Void
+
+    var body: some View {
+        ChatRowFrame(name: name, date: pending.createdAt, showsHeader: showsHeader) {
+            Group {
                 if !pending.text.isEmpty {
-                    Text(pending.text).font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(ChatFormat.attributed(pending.text, markdown: false))
+                        .font(.body).fixedSize(horizontal: false, vertical: true)
                 }
                 if !pending.uploads.isEmpty {
-                    Label(pending.uploads.count == 1 ? "1 photo" : "\(pending.uploads.count) photos", systemImage: "photo")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                if let failure = pending.failure {
-                    Label(failure, systemImage: "exclamationmark.circle.fill")
-                        .font(.caption).foregroundStyle(WorkplaceTheme.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 16) {
-                        Button("Try again", action: retry).font(.subheadline.weight(.semibold))
-                        Button("Discard", role: .destructive, action: discard).font(.subheadline)
-                    }
-                    .buttonStyle(.borderless)
-                    .frame(minHeight: 44)
-                } else {
                     HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Sending…").font(.caption).foregroundStyle(.secondary)
+                        ForEach(Array(pending.uploads.enumerated()), id: \.offset) { _, upload in
+                            ChatPendingPhoto(upload: upload, sending: !pending.isFailed)
+                        }
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .opacity(pending.isFailed ? 0.5 : 0.6)
+            if let failure = pending.failure {
+                Label(failure, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption).foregroundStyle(WorkplaceTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 16) {
+                    Button("Try again", action: retry).font(.subheadline.weight(.semibold))
+                    Button("Discard", role: .destructive, action: discard).font(.subheadline)
+                }
+                .buttonStyle(.borderless)
+                .frame(minHeight: 44)
+            }
         }
-        .padding(.horizontal, 16).padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(pending.isFailed ? "Not sent" : "Sending")
+    }
+}
+
+/// A photo that is being sent, shown from the copy already prepared for upload.
+struct ChatPendingPhoto: View {
+    let upload: ChatUpload
+    var sending = true
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color(uiColor: .secondarySystemBackground)
+            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            if sending { ProgressView().padding(8).background(.regularMaterial, in: Circle()) }
+        }
+        .frame(width: 96, height: 96)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityLabel("Photo")
+        .task(id: upload.name) {
+            let encoded = upload.dataBase64
+            image = await Task.detached(priority: .userInitiated) {
+                guard let data = Data(base64Encoded: encoded), let full = UIImage(data: data) else { return nil as UIImage? }
+                return full.preparingThumbnail(of: CGSize(width: 288, height: 288)) ?? full
+            }.value
+        }
     }
 }
 

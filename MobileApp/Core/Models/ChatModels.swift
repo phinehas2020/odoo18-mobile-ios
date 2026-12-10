@@ -203,6 +203,39 @@ struct ChatReaction: Codable, Hashable, Identifiable {
         mine = try c.decodeIfPresent(Bool.self, forKey: .mine) ?? false
         names = try c.decodeIfPresent([String].self, forKey: .names) ?? []
     }
+
+    /// The reactions after I tap `emoji`: mine is added, or taken back if it was already there.
+    static func toggled(_ reactions: [ChatReaction], emoji: String, myName: String = "You") -> [ChatReaction] {
+        var result = reactions
+        if let index = result.firstIndex(where: { $0.emoji == emoji }) {
+            if result[index].mine {
+                result[index].mine = false
+                result[index].count -= 1
+                if let mine = result[index].names.firstIndex(of: myName) { result[index].names.remove(at: mine) }
+                if result[index].count <= 0 { result.remove(at: index) }
+            } else {
+                result[index].mine = true
+                result[index].count += 1
+                result[index].names.append(myName)
+            }
+        } else {
+            result.append(ChatReaction(emoji: emoji, count: 1, mine: true, names: [myName]))
+        }
+        return result
+    }
+
+    /// The first emoji in what the keyboard produced, or nil for letters, digits and blanks.
+    /// The server stores up to 16 code points, which covers every emoji including family sequences.
+    static func emoji(in typed: String) -> String? {
+        for character in typed {
+            let scalars = character.unicodeScalars
+            guard scalars.count <= 16, let first = scalars.first else { continue }
+            let pictured = scalars.contains { $0.properties.isEmojiPresentation }
+                || (first.properties.isEmoji && scalars.count > 1)
+            if pictured { return String(character) }
+        }
+        return nil
+    }
 }
 
 struct ChatMessage: Codable, Identifiable, Hashable {
@@ -268,14 +301,57 @@ struct ChatDraft: Decodable, Equatable {
 
 /// Reveals a streamed reply a little at a time, so text that arrives in bursts reads as typing.
 enum ChatStream {
-    /// The next text to show on the way from `shown` to `target`: a longer prefix of `target`.
-    /// Bigger steps when far behind, so the display never trails the server by more than a moment.
-    static func advance(shown: String, target: String) -> String {
+    /// `shown` extended by up to `count` characters of `target`. Only ever a prefix of `target`:
+    /// if the server's text is not a continuation, it falls back to what both agree on first.
+    static func extend(_ shown: String, toward target: String, by count: Int) -> String {
         var kept = shown
         if !target.hasPrefix(kept) { kept = kept.commonPrefix(with: target) }
-        let remaining = target.count - kept.count
-        guard remaining > 0 else { return kept }
-        return String(target.prefix(kept.count + max(2, remaining / 12)))
+        let have = kept.count
+        guard count > 0, have < target.count else { return kept }
+        return String(target.prefix(have + count))
+    }
+}
+
+/// Sets the typing speed for a streamed reply. Text arrives in a chunk each time the phone asks,
+/// so each chunk is spread evenly over the time until the next one is expected. The result is a
+/// steady pace that follows the assistant's own speed, with no sprint-and-stall.
+struct ChatStreamPacer {
+    /// Characters a second. A short tail never drags.
+    static let minimumRate = 45.0
+    /// Once the whole reply is known, the rest is shown within about this long.
+    static let finishWithin = 0.8
+
+    private(set) var rate = ChatStreamPacer.minimumRate
+    private var lastArrival: Date?
+    private var interval = 1.0
+    private var carry = 0.0
+
+    /// More text arrived. `backlog` is how many characters are known but not yet shown.
+    mutating func arrived(backlog: Int, at now: Date = Date(), final: Bool = false) {
+        if let lastArrival {
+            let gap = min(max(now.timeIntervalSince(lastArrival), 0.3), 3)
+            interval = interval * 0.5 + gap * 0.5
+        }
+        lastArrival = now
+        if final {
+            rate = max(rate, Double(backlog) / Self.finishWithin)
+        } else {
+            // A little longer than the expected gap, so there is still something to type when
+            // the next chunk is slightly late.
+            rate = max(Self.minimumRate, Double(backlog) / (interval * 1.15))
+        }
+    }
+
+    /// How many characters to reveal now, `elapsed` seconds after the last call.
+    mutating func take(elapsed: TimeInterval, backlog: Int) -> Int {
+        guard backlog > 0 else {
+            carry = 0
+            return 0
+        }
+        carry += rate * max(0, elapsed)
+        let whole = min(backlog, Int(carry))
+        carry -= Double(whole)
+        return whole
     }
 }
 
@@ -384,6 +460,9 @@ struct ChatPendingMessage: Identifiable, Hashable {
     let uploads: [ChatUpload]
     let createdAt: Date
     var failure: String?
+    /// Set when the server's copy showed up in a refresh before the send call returned, so the
+    /// message is not shown twice in the meantime.
+    var arrivedId: Int? = nil
 
     var id: String { token }
     var isFailed: Bool { failure != nil }
@@ -394,16 +473,27 @@ enum ChatRow: Identifiable, Hashable {
     case day(Date)
     case unreadMarker
     case message(ChatMessage, showsHeader: Bool)
-    case pending(ChatPendingMessage)
+    case pending(ChatPendingMessage, showsHeader: Bool)
+    /// An assistant preparing a reply, or writing one.
+    case activity(name: String, writing: Bool)
 
     var id: String {
         switch self {
         case .day(let date): return "day-\(Int(date.timeIntervalSince1970))"
         case .unreadMarker: return "unread"
         case .message(let message, _): return "m-\(message.id)"
-        case .pending(let pending): return "p-\(pending.token)"
+        case .activity(let name, _): return "activity-\(name)"
+        case .pending(let pending, _): return "p-\(pending.token)"
         }
     }
+}
+
+/// A row with the identity the screen keeps for it. An assistant's "working" dots, the reply as
+/// it is written and the finished message are one row to the screen: it changes in place and is
+/// never taken out and put back, which is what made the conversation jump at the end of a reply.
+struct ChatDisplayRow: Identifiable, Hashable {
+    let id: String
+    let row: ChatRow
 }
 
 enum ChatTimeline {
@@ -438,7 +528,21 @@ enum ChatTimeline {
             rows.append(.message(message, showsHeader: message.kind == .message && !continues))
             previous = message
         }
-        rows.append(contentsOf: pending.map(ChatRow.pending))
+        // Messages still being sent sit where they will land: under today's date, and under my
+        // own name unless they continue what I just wrote.
+        var mineBefore: Date? = previous.flatMap { $0.isMine && $0.kind == .message ? $0.date : nil }
+        for item in pending where item.arrivedId == nil {
+            let day = calendar.startOfDay(for: item.createdAt)
+            var broke = false
+            if day != lastDay {
+                rows.append(.day(day))
+                lastDay = day
+                broke = true
+            }
+            let continues = !broke && (mineBefore.map { item.createdAt.timeIntervalSince($0) < groupingWindow } ?? false)
+            rows.append(.pending(item, showsHeader: !continues))
+            mineBefore = item.createdAt
+        }
         return rows
     }
 

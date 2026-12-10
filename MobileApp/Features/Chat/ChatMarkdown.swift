@@ -21,6 +21,85 @@ struct ChatMarkdownItem: Equatable {
 }
 
 enum ChatMarkdown {
+    private final class Parsed { let blocks: [ChatMarkdownBlock]; init(_ blocks: [ChatMarkdownBlock]) { self.blocks = blocks } }
+    private static let cache: NSCache<NSString, Parsed> = {
+        let cache = NSCache<NSString, Parsed>()
+        cache.countLimit = 300
+        return cache
+    }()
+
+    /// `parse`, remembered: a conversation redraws often and its finished replies never change.
+    static func blocks(_ source: String) -> [ChatMarkdownBlock] {
+        let key = source as NSString
+        if let hit = cache.object(forKey: key) { return hit.blocks }
+        let blocks = parse(source)
+        cache.setObject(Parsed(blocks), forKey: key)
+        return blocks
+    }
+
+    /// A reply that is still being written, tidied so half-typed syntax never flashes as raw symbols:
+    /// a table waits for its second line, a lone `#` or `-` waits for its text, and bold, code or a
+    /// link opened on the last line is closed for now.
+    static func settled(_ partial: String) -> String {
+        var lines = partial.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let openFence = lines.filter { fence($0.trimmingCharacters(in: .whitespaces)) != nil }.count % 2 == 1
+        if openFence { return lines.joined(separator: "\n") }   // everything in a code block is literal
+
+        func trimmed(_ index: Int) -> String { lines[index].trimmingCharacters(in: .whitespaces) }
+
+        // A line that is so far only a marker: "#", "-", "1.", "``", "--".
+        if let last = lines.indices.last, isBareMarker(trimmed(last)) { lines.removeLast() }
+
+        // The first line or two of a table look like stray pipes until the |---| line is complete.
+        var start = lines.count
+        while start > 0, !trimmed(start - 1).isEmpty, trimmed(start - 1).contains("|") { start -= 1 }
+        if start < lines.count {
+            let established = start + 1 < lines.count && isTableSeparator(lines[start + 1])
+            if !established { lines.removeSubrange(start...) }
+        }
+
+        if let last = lines.indices.last, !trimmed(last).isEmpty { lines[last] = closingInline(lines[last]) }
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func isBareMarker(_ trimmed: String) -> Bool {
+        guard !trimmed.isEmpty, trimmed.count <= 10 else { return false }
+        if trimmed.allSatisfy({ "#".contains($0) }) { return true }
+        if trimmed.allSatisfy({ "-*_+> ".contains($0) }) { return true }
+        if trimmed.allSatisfy({ "`~".contains($0) }) { return true }
+        let digits = trimmed.prefix(while: \.isNumber)
+        let rest = trimmed.dropFirst(digits.count)
+        return !digits.isEmpty && (rest == "." || rest == ")")
+    }
+
+    /// Closes what the last line has opened but not finished yet.
+    private static func closingInline(_ line: String) -> String {
+        var text = line
+        // "[label](https://exa" shows as "label" until the address is complete.
+        if let open = text.range(of: "](", options: .backwards), !text[open.upperBound...].contains(")"),
+           let bracket = text[..<open.lowerBound].range(of: "[", options: .backwards) {
+            text = String(text[..<bracket.lowerBound]) + String(text[bracket.upperBound..<open.lowerBound])
+        }
+        if text.filter({ $0 == "`" }).count % 2 == 1 { return text + "`" }
+        func marks(_ s: String) -> (bold: Int, single: Int) {
+            let bold = s.components(separatedBy: "**").count - 1
+            let isBullet = s.trimmingCharacters(in: .whitespaces).hasPrefix("* ")
+            return (bold, s.replacingOccurrences(of: "**", with: "").filter { $0 == "*" }.count - (isBullet ? 1 : 0))
+        }
+        var body = text
+        var count = marks(body)
+        if body.hasSuffix("*"), count.bold % 2 == 1 || count.single % 2 == 1 {
+            // An opener with nothing after it yet, or half of a closing pair.
+            while body.hasSuffix("*") { body.removeLast() }
+            while body.last == " " { body.removeLast() }
+            count = marks(body)
+        }
+        if count.bold % 2 == 1 { return body + "**" }
+        if count.single % 2 == 1 { return body + "*" }
+        return body
+    }
+
     static func parse(_ source: String) -> [ChatMarkdownBlock] {
         let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var blocks: [ChatMarkdownBlock] = []
@@ -252,8 +331,12 @@ enum ChatMarkdown {
 
 struct ChatMarkdownView: View {
     private let blocks: [ChatMarkdownBlock]
+    @ScaledMetric(relativeTo: .footnote) private var cellLimit: CGFloat = 220
 
-    init(_ source: String) { blocks = ChatMarkdown.parse(source) }
+    /// `remembered: false` for text that changes many times a second while a reply is written.
+    init(_ source: String, remembered: Bool = true) {
+        blocks = remembered ? ChatMarkdown.blocks(source) : ChatMarkdown.parse(source)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -270,10 +353,10 @@ struct ChatMarkdownView: View {
                 .font(level == 1 ? .title3.bold() : level == 2 ? .headline : .subheadline.weight(.semibold))
                 .padding(.top, 2)
                 .accessibilityAddTraits(.isHeader)
-                
 
         case .paragraph(let text):
             Text(ChatMarkdown.inline(text))
+                .fixedSize(horizontal: false, vertical: true)
 
         case .list(let items):
             VStack(alignment: .leading, spacing: 6) {
@@ -281,6 +364,7 @@ struct ChatMarkdownView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(item.marker).foregroundStyle(.secondary).monospacedDigit()
                         Text(ChatMarkdown.inline(item.text))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.level) * 18)
                 }
@@ -310,11 +394,11 @@ struct ChatMarkdownView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(ChatMarkdown.inline(cell))
-                                    .font(index == 0 ? .footnote.weight(.semibold) : .footnote)
-                                    .frame(maxWidth: 220, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    
+                                ChatCappedWidth(limit: cellLimit) {
+                                    Text(ChatMarkdown.inline(cell))
+                                        .font(index == 0 ? .footnote.weight(.semibold) : .footnote)
+                                }
+                                .gridColumnAlignment(.leading)
                             }
                         }
                         if index == 0 { Divider() }

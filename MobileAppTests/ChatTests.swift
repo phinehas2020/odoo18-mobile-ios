@@ -149,10 +149,12 @@ final class ChatTests: XCTestCase {
             case .day: return "day"
             case .unreadMarker: return "new"
             case .message(let message, let header): return "\(message.id)\(header ? "H" : "")"
-            case .pending: return "pending"
+            case .pending(_, let header): return "pending\(header ? "H" : "")"
+            case .activity: return "activity"
             }
         }
-        XCTAssertEqual(shape, ["day", "1H", "2", "3H", "new", "4H", "day", "5H", "pending"])
+        XCTAssertEqual(shape, ["day", "1H", "2", "3H", "new", "4H", "day", "5H", "day", "pendingH"],
+                       "A message being sent sits under today's date and my name, where it will land")
         XCTAssertEqual(Set(rows.map(\.id)).count, rows.count, "Row ids must be unique for scrolling")
     }
 
@@ -175,7 +177,8 @@ final class ChatTests: XCTestCase {
     }
 
     @MainActor
-    func testStreamedReplyShowsWhileWrittenThenGivesWayToTheMessage() async throws {
+    func testStreamedReplyShowsWhileWrittenThenTheMessageFinishesTyping() async throws {
+        let final = "It is waiting on a label. Reprint it from the packing screen and scan the box again."
         var polls = 0
         MockURLProtocol.requestHandler = { request in
             let path = request.url?.path ?? ""
@@ -185,9 +188,9 @@ final class ChatTests: XCTestCase {
                 case 1: return self.respond(200, Self.page([Self.message(5, "Why is 1042 stuck?", mine: true)]), for: request)
                 case 2: return self.respond(200, Self.page([], working: ["Gristmill Assistant"]), for: request)
                 case 3: return self.respond(200, Self.page([], working: ["Gristmill Assistant"], draft: "It is waiting"), for: request)
+                case 4: return self.respond(200, Self.page([], working: ["Gristmill Assistant"]), for: request)
                 default:
-                    return self.respond(200, Self.page([Self.message(6, "It is waiting on a label.", author: 90,
-                                                                     name: "Gristmill Assistant", bot: true)]), for: request)
+                    return self.respond(200, Self.page([Self.message(6, final, author: 90, name: "Gristmill Assistant", bot: true)]), for: request)
                 }
             }
             if path.hasSuffix("/read") { return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request) }
@@ -198,33 +201,122 @@ final class ChatTests: XCTestCase {
         await model.load(client: client)
         await model.poll(client: client)
         XCTAssertNil(model.streaming, "Working, but nothing written yet")
+        let rowId = try XCTUnwrap(model.rows.last?.id)
+        XCTAssertEqual(model.rows.last?.row, .activity(name: "Gristmill Assistant", writing: false))
         XCTAssertEqual(model.pollInterval, .seconds(2))
         await model.poll(client: client)
-        XCTAssertEqual(model.pollInterval, .milliseconds(900))
+        XCTAssertEqual(model.pollInterval, .milliseconds(800))
         let whole = ChatDraft(name: "Gristmill Assistant", text: "It is waiting")
         for _ in 0..<200 where model.streaming != whole { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(model.streaming, whole)
+        XCTAssertEqual(model.rows.last, ChatDisplayRow(id: rowId, row: .activity(name: "Gristmill Assistant", writing: true)))
+
         await model.poll(client: client)
-        XCTAssertNil(model.streaming, "The finished message replaces the draft at once")
-        XCTAssertEqual(model.messages.last?.text, "It is waiting on a label.")
+        XCTAssertEqual(model.streaming, whole, "A refresh between two steps keeps what is written on screen")
+
+        await model.poll(client: client)
+        XCTAssertNil(model.streaming, "The finished message takes the draft's place at once")
+        XCTAssertEqual(model.messages.last?.text, final)
+        XCTAssertEqual(model.revealingMessageId, 6, "and carries on typing from the same spot")
+        XCTAssertEqual(model.rows.last?.id, rowId, "Dots, draft and finished message are one row: nothing is removed and re-added")
+        XCTAssertEqual(model.rows.filter { $0.id == rowId }.count, 1)
+        XCTAssertTrue(final.hasPrefix(model.stream.text) && model.stream.text.count >= whole.text.count, "No jump back, no jump ahead")
         XCTAssertEqual(model.pollInterval, .seconds(4))
+        for _ in 0..<200 where model.revealingMessageId != nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNil(model.revealingMessageId, "Typing ends and the message stands on its own")
+        XCTAssertNil(model.streaming)
+    }
+
+    @MainActor
+    func testReplyThatWasNeverStreamedAppearsWhole() async throws {
+        var polls = 0
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                polls += 1
+                if polls == 1 { return self.respond(200, Self.page([Self.message(5, "Hi", mine: true)]), for: request) }
+                return self.respond(200, Self.page([Self.message(6, "Hello there", author: 90, name: "Gristmill Assistant", bot: true)]), for: request)
+            }
+            if path.hasSuffix("/read") { return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request) }
+            return self.respond(200, Data(#"{"id":40,"kind":"dm","name":"Gristmill Assistant","is_bot":true}"#.utf8), for: request)
+        }
+        let model = ChatThreadModel(conversationId: 40)
+        let client = client()
+        await model.load(client: client)
+        await model.poll(client: client)
+        XCTAssertNil(model.revealingMessageId)
+        XCTAssertNil(model.streaming)
+        XCTAssertEqual(model.rows.count, 3, "The date and both messages")
     }
 
     func testStreamedReplyIsRevealedByExtendingOnly() {
         let target = "Order **S1042** is waiting on a label. Reprint it from the packing screen."
         var shown = ""
-        var steps = 0
         while shown != target {
-            let next = ChatStream.advance(shown: shown, target: target)
+            let next = ChatStream.extend(shown, toward: target, by: 7)
             XCTAssertTrue(next.hasPrefix(shown) && next.count > shown.count && target.hasPrefix(next))
             shown = next
-            steps += 1
         }
-        XCTAssertGreaterThan(steps, 5, "Revealed gradually, not in one jump")
-        XCTAssertLessThan(steps, 40, "Catches up quickly when far behind")
-        XCTAssertEqual(ChatStream.advance(shown: target, target: target), target)
+        XCTAssertEqual(ChatStream.extend(target, toward: target, by: 5), target)
+        XCTAssertEqual(ChatStream.extend("Order", toward: target, by: 0), "Order")
         // If the server's text is not a continuation, fall back to what both agree on.
-        XCTAssertEqual(ChatStream.advance(shown: "Order S9", target: "Order"), "Order")
+        XCTAssertEqual(ChatStream.extend("Order S9", toward: "Order", by: 3), "Order")
+    }
+
+    func testStreamedReplyIsTypedAtASteadyPaceThatFollowsTheServer() {
+        // 120 characters arrive every 0.8 seconds; the screen redraws 30 times a second.
+        var pacer = ChatStreamPacer()
+        let start = Date(timeIntervalSince1970: 0)
+        var known = 0, shown = 0
+        var perSecond: [Int] = []
+        var longestStall = 0, stall = 0
+        for tick in 0..<(30 * 8) {
+            let now = start.addingTimeInterval(Double(tick) / 30)
+            if tick % 24 == 0 {
+                known += 120
+                pacer.arrived(backlog: known - shown, at: now)
+            }
+            let step = pacer.take(elapsed: 1.0 / 30, backlog: known - shown)
+            shown += step
+            stall = step == 0 ? stall + 1 : 0
+            longestStall = max(longestStall, stall)
+            if tick % 30 == 29 { perSecond.append(shown - perSecond.reduce(0, +)) }
+        }
+        let settled = perSecond.dropFirst(2)
+        XCTAssertLessThan(longestStall, 6, "Never sits still for a visible moment while text keeps arriving")
+        XCTAssertGreaterThan(settled.min() ?? 0, 110, "Keeps up with 150 characters a second")
+        XCTAssertLessThan(settled.max() ?? 999, 190, "without sprinting")
+        XCTAssertLessThan(known - shown, 200, "and never falls far behind")
+
+        // Once the whole reply is known, what is left is shown within about a second.
+        pacer.arrived(backlog: 400, at: start.addingTimeInterval(9), final: true)
+        var left = 400, ticks = 0
+        while left > 0, ticks < 100 { left -= pacer.take(elapsed: 1.0 / 30, backlog: left); ticks += 1 }
+        XCTAssertLessThanOrEqual(ticks, 30)
+    }
+
+    func testHalfWrittenMarkdownNeverShowsAsRawSymbols() {
+        XCTAssertEqual(ChatMarkdown.settled("Order **S10"), "Order **S10**", "Bold is closed for now")
+        XCTAssertEqual(ChatMarkdown.settled("Order **"), "Order", "An opener with nothing after it waits")
+        XCTAssertEqual(ChatMarkdown.settled("Order **S1042** is *wait"), "Order **S1042** is *wait*")
+        XCTAssertEqual(ChatMarkdown.settled("Order **S1042** is ready"), "Order **S1042** is ready", "Finished text is left alone")
+        XCTAssertEqual(ChatMarkdown.settled("Run `odoo-bin -u"), "Run `odoo-bin -u`")
+        XCTAssertEqual(ChatMarkdown.settled("SKU HG_5LB_WW is low"), "SKU HG_5LB_WW is low", "Underscores in a SKU are not italics")
+        XCTAssertEqual(ChatMarkdown.settled("See [the order](https://example.com/or"), "See the order")
+        XCTAssertEqual(ChatMarkdown.settled("Steps:\n\n#"), "Steps:", "A lone marker waits for its text")
+        XCTAssertEqual(ChatMarkdown.settled("Steps:\n- Print\n-"), "Steps:\n- Print")
+        XCTAssertEqual(ChatMarkdown.settled("Steps:\n1."), "Steps:")
+        XCTAssertEqual(ChatMarkdown.settled("* Print the **label"), "* Print the **label**", "A bullet's star is not italics")
+
+        let header = "Here:\n\n| SKU | On hand |"
+        XCTAssertEqual(ChatMarkdown.settled(header), "Here:", "A table waits until it can be drawn as one")
+        XCTAssertEqual(ChatMarkdown.settled(header + "\n|--"), header + "\n|--")
+        XCTAssertEqual(ChatMarkdown.parse(ChatMarkdown.settled(header + "\n|---|---|\n| HG_5LB | 4")).last,
+                       .table([["SKU", "On hand"], ["HG_5LB", "4"]]))
+
+        let code = "Run:\n```\nodoo-bin **not bold"
+        XCTAssertEqual(ChatMarkdown.settled(code), code, "Inside a code block everything is literal")
+        XCTAssertEqual(ChatMarkdown.parse(ChatMarkdown.settled(code)).last, .code("odoo-bin **not bold"))
     }
 
     func testPageDecodesDraftsAndToleratesServersWithoutThem() throws {
@@ -475,5 +567,105 @@ final class ChatTests: XCTestCase {
         await model.toggleReaction("✅", on: message, client: client)
         XCTAssertEqual(sent.map { $0["add"] as? Bool }, [false, true])
         XCTAssertEqual(sent.map { $0["emoji"] as? String }, ["👍", "✅"])
+    }
+
+    func testReactionsToggleLocallyAndAnyEmojiIsAccepted() {
+        var reactions = [ChatReaction(emoji: "👍", count: 2, mine: false, names: ["Ben", "Anna"])]
+        reactions = ChatReaction.toggled(reactions, emoji: "👍")
+        XCTAssertEqual(reactions, [ChatReaction(emoji: "👍", count: 3, mine: true, names: ["Ben", "Anna", "You"])])
+        reactions = ChatReaction.toggled(reactions, emoji: "🫡")
+        XCTAssertEqual(reactions.map(\.emoji), ["👍", "🫡"])
+        reactions = ChatReaction.toggled(reactions, emoji: "👍")
+        XCTAssertEqual(reactions.first, ChatReaction(emoji: "👍", count: 2, mine: false, names: ["Ben", "Anna"]))
+        reactions = ChatReaction.toggled(reactions, emoji: "🫡")
+        XCTAssertEqual(reactions.map(\.emoji), ["👍"], "Taking back the only one removes the chip")
+
+        XCTAssertEqual(ChatReaction.emoji(in: "🌾"), "🌾")
+        XCTAssertEqual(ChatReaction.emoji(in: "👍🏽"), "👍🏽", "Skin tones stay attached")
+        XCTAssertEqual(ChatReaction.emoji(in: "👨‍👩‍👧‍👦"), "👨‍👩‍👧‍👦", "Family sequences fit the server's 16 code points")
+        XCTAssertEqual(ChatReaction.emoji(in: "🇺🇸"), "🇺🇸")
+        XCTAssertEqual(ChatReaction.emoji(in: "1️⃣"), "1️⃣")
+        XCTAssertEqual(ChatReaction.emoji(in: "ok 🎉🎉"), "🎉", "The first emoji typed is the choice")
+        XCTAssertNil(ChatReaction.emoji(in: "ok"))
+        XCTAssertNil(ChatReaction.emoji(in: "7"))
+        XCTAssertNil(ChatReaction.emoji(in: " \n"))
+    }
+
+    @MainActor
+    func testReactionShowsAtOnceSurvivesARefreshAndIsUndoneWhenItCannotBeSaved() async throws {
+        var reactionCalls = 0
+        var failReactions = false
+        var duringSave: [String] = []
+        let model = ChatThreadModel(conversationId: 13)
+        let client = client()
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/reactions") {
+                reactionCalls += 1
+                if failReactions { throw URLError(.timedOut) }
+                return self.respond(200, Data(#"{"id":9,"kind":"message","text":"ok","reactions":[{"emoji":"🌾","count":1,"mine":true,"names":["Cara Field"]}]}"#.utf8), for: request)
+            }
+            if path.hasSuffix("/read") { return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request) }
+            if path.hasSuffix("/messages") { return self.respond(200, Self.page([Self.message(9, "ok")]), for: request) }
+            return self.respond(200, Data(#"{"id":13,"kind":"channel","name":"shipping"}"#.utf8), for: request)
+        }
+        await model.load(client: client)
+        let message = try XCTUnwrap(model.messages.first)
+
+        async let saving: Void = model.toggleReaction("🌾", on: message, client: client)
+        await Task.yield()
+        duringSave = model.messages.first?.reactions.map(\.emoji) ?? []
+        await saving
+        XCTAssertEqual(duringSave, ["🌾"], "Shown before the server answers")
+        XCTAssertEqual(model.messages.first?.reactions.first?.names, ["Cara Field"], "Then replaced by the server's version")
+
+        failReactions = true
+        await model.toggleReaction("🎉", on: try XCTUnwrap(model.messages.first), client: client)
+        XCTAssertEqual(model.messages.first?.reactions.map(\.emoji), ["🌾"], "A reaction that was not saved is taken back")
+        XCTAssertNotNil(model.actionMessage)
+        XCTAssertEqual(reactionCalls, 2)
+    }
+
+    @MainActor
+    func testMyMessageIsNotShownTwiceWhenARefreshBringsItBackFirst() async throws {
+        let model = ChatThreadModel(conversationId: 13)
+        let client = client()
+        let mine = Self.message(77, "Pallet 4 is ready", author: 7, name: "Cara Field", mine: true)
+        var posted = false
+        var failPost = false
+        var rowsWhileSending: [String] = []
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/read") { return self.respond(200, Data(#"{"unread_count":0}"#.utf8), for: request) }
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                return self.respond(200, Self.page(posted ? [mine] : []), for: request)
+            }
+            if request.httpMethod == "POST", path.hasSuffix("/messages") {
+                posted = true
+                // The server has the message, but its answer is slow: a refresh gets there first.
+                let done = self.expectation(description: "refresh during send")
+                Task { @MainActor in
+                    await model.poll(client: client)
+                    rowsWhileSending = model.rows.map(\.id)
+                    done.fulfill()
+                }
+                self.wait(for: [done], timeout: 5)
+                if failPost { throw URLError(.timedOut) }
+                return self.respond(201, Data(mine.utf8), for: request)
+            }
+            return self.respond(200, Data(#"{"id":13,"kind":"channel","name":"shipping"}"#.utf8), for: request)
+        }
+        await model.load(client: client)
+        await model.send(text: "Pallet 4 is ready", client: client)
+        XCTAssertEqual(rowsWhileSending.filter { $0.hasPrefix("m-") }, ["m-77"])
+        XCTAssertTrue(rowsWhileSending.allSatisfy { !$0.hasPrefix("p-") }, "Shown once, not as a sent and a sending copy")
+        XCTAssertTrue(model.pending.isEmpty)
+        XCTAssertEqual(model.messages.map(\.id), [77])
+
+        // If the answer never comes, the send is shown as not sent rather than dropped.
+        failPost = true
+        await model.send(text: "Pallet 4 is ready", client: client)
+        XCTAssertEqual(model.pending.first?.isFailed, true)
+        XCTAssertTrue(model.rows.contains { $0.id.hasPrefix("p-") })
     }
 }

@@ -129,9 +129,12 @@ final class ChatStore: ObservableObject {
         guard message.kind == .message, let index = conversations.firstIndex(where: { $0.id == id }),
               (conversations[index].lastMessage?.id ?? 0) <= message.id else { return }
         let text = message.text.isEmpty ? (message.attachments.contains { $0.isImage } ? "Photo" : (message.attachments.isEmpty ? "" : "File")) : message.text
-        conversations[index].lastMessage = ChatPreview(id: message.id, text: text, date: message.date,
-                                                       authorName: message.author?.name ?? "", isMine: message.isMine)
-        conversations[index].lastActivity = message.date ?? conversations[index].lastActivity
+        // Called on every refresh of an open conversation: only publish when something moved.
+        var row = conversations[index]
+        row.lastMessage = ChatPreview(id: message.id, text: text, date: message.date,
+                                      authorName: message.author?.name ?? "", isMine: message.isMine)
+        row.lastActivity = message.date ?? row.lastActivity
+        if row != conversations[index] { conversations[index] = row }
     }
 
     // MARK: Sections
