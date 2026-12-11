@@ -26,13 +26,13 @@ struct InventoryDetailView: View {
                         Section {
                             if !networkMonitor.isOnline {
                                 OfflineBanner(pendingCount: syncEngine.pendingOutboxCount)
-                            }
-                            if viewModel.needsRefresh {
+                            } else if viewModel.needsRefresh {
                                 RefreshBanner {
                                     Task {
                                         await viewModel.load(apiClient: apiProvider.client, pickingId: pickingId)
                                     }
                                 }
+                                .disabled(viewModel.isLoading || viewModel.isSubmitting)
                             }
                         }
                     }
@@ -60,9 +60,14 @@ struct InventoryDetailView: View {
                                     .font(.title3.weight(.semibold)).monospacedDigit()
                                     .foregroundStyle(WorkplaceTheme.accent)
                                 if line.tracking == "lot" || line.tracking == "serial" {
-                                    Label("\(line.tracking == "serial" ? "Serial" : "Lot"): \(line.lotName ?? "Required")", systemImage: "tag")
+                                    let value = line.lotName.flatMap { $0.isEmpty ? nil : $0 } ?? (line.lotId == nil ? "Not entered" : "Recorded")
+                                    Label("\(line.tracking == "serial" ? "Serial" : "Lot"): \(value)", systemImage: "tag")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                if isEditable(detail), let issue = line.transferReviewIssue {
+                                    Label(issue, systemImage: "exclamationmark.triangle")
                                         .font(.subheadline)
-                                        .foregroundStyle(line.qtyDone > 0 && line.lotName == nil ? WorkplaceTheme.attention : Color.secondary)
+                                        .foregroundStyle(WorkplaceTheme.attention)
                                 }
                                 ProgressView(value: line.qtyDemanded == 0 ? 0 : min(1, max(0, line.qtyDone / line.qtyDemanded)))
                                     .accessibilityLabel("Progress for \(line.productName)")
@@ -75,59 +80,53 @@ struct InventoryDetailView: View {
                                         .frame(minHeight: 44)
                                         .accessibilityLabel("Edit received quantity for \(line.productName)")
                                         .accessibilityValue("\(line.qtyDone.formatted()) \(line.uomName ?? "")")
-                                        .disabled(viewModel.isSubmitting || viewModel.needsRefresh || !networkMonitor.isOnline)
+                                        .disabled(!canUpdate)
                                 }
                             }.padding(.vertical, 8)
                         }
                     }
 
-                    if detail.pickingTypeCode == "incoming" && !unstartedMoves(in: detail).isEmpty {
-                        Section("Not received") {
-                            ForEach(unstartedMoves(in: detail)) { move in
+                    let remaining = detail.movesForReceiptEntry
+                    if !remaining.isEmpty {
+                        Section("Still to receive") {
+                            ForEach(remaining) { move in
+                                let nextSerial = move.tracking == "serial" && detail.lines.contains { $0.moveId == move.id }
                                 VStack(alignment: .leading, spacing: 10) {
                                     Text(move.productName).font(.headline)
-                                    Text("Demanded \(move.qtyDemanded.formatted()) \(move.uomName ?? "")")
+                                    Text("Expected \(move.qtyDemanded.formatted()) \(move.uomName ?? "")")
                                         .font(.subheadline.weight(.medium)).monospacedDigit()
                                         .foregroundStyle(.secondary)
                                     Button { selectedMove = move } label: {
-                                        Label("Receive product", systemImage: "tray.and.arrow.down")
+                                        Label(nextSerial ? "Receive next serial" : "Receive product", systemImage: "tray.and.arrow.down")
                                     }
                                         .buttonStyle(.bordered)
                                         .frame(minHeight: 44)
-                                        .accessibilityLabel("Receive \(move.productName)")
+                                        .accessibilityLabel(nextSerial ? "Receive next serial for \(move.productName)" : "Receive \(move.productName)")
                                         .accessibilityValue("\(move.qtyDemanded.formatted()) \(move.uomName ?? "") expected")
-                                        .disabled(viewModel.isSubmitting || viewModel.needsRefresh || !networkMonitor.isOnline)
+                                        .disabled(!canUpdate)
                                 }.padding(.vertical, 8)
                             }
-                        }
-                    }
-
-                    if !completionBlockers(in: detail).isEmpty {
-                        Section {
-                            WorkplaceNotice(title: "Resolve before completion",
-                                message: completionBlockers(in: detail).joined(separator: "\n"),
-                                symbol: "exclamationmark.triangle.fill")
                         }
                     }
 
                     if isEditable(detail) {
                         Section {
                             DisclosureGroup("Enter barcode manually") {
-                            TextField("Barcode", text: $barcodeInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .frame(minHeight: 44)
-                                .focused($barcodeFocused)
-                                .accessibilityLabel("Product barcode")
-                                .submitLabel(.done)
-                                .onSubmit { submitScan() }
-                            Button("Add barcode") { submitScan() }
-                                .buttonStyle(.bordered)
-                                .frame(minHeight: 44)
-                                .disabled(barcodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                TextField("Barcode", text: $barcodeInput)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .frame(minHeight: 44)
+                                    .focused($barcodeFocused)
+                                    .accessibilityLabel("Product barcode")
+                                    .submitLabel(.done)
+                                    .onSubmit { submitScan() }
+                                Button("Add barcode") { submitScan() }
+                                    .buttonStyle(.bordered)
+                                    .frame(minHeight: 44)
+                                    .disabled(barcodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
-                        .disabled(viewModel.isLoading || viewModel.isSubmitting || viewModel.needsRefresh)
+                        .disabled(!canUpdate)
                     }
 
                     if detail.state == "done" {
@@ -136,7 +135,7 @@ struct InventoryDetailView: View {
                                 WorkplaceActionLabel(title: "Return goods", subtitle: "Review quantities and create a return transfer.", symbol: "arrow.uturn.backward")
                             }
                             .accessibilityLabel("Return goods from \(detail.name)")
-                            .disabled(!networkMonitor.isOnline || viewModel.needsRefresh)
+                            .disabled(!canUpdate)
                         }
                     }
                 }
@@ -178,36 +177,21 @@ struct InventoryDetailView: View {
                         Label("Scan", systemImage: "barcode.viewfinder")
                     }
                     .accessibilityLabel("Scan barcode")
-                    .disabled(viewModel.isLoading || viewModel.isSubmitting || viewModel.needsRefresh)
+                    .disabled(!canUpdate)
                 }
             }
         }
-        .workplaceBottomBar {
+        .workplaceBottomBar(isPresented: viewModel.detail.map(isEditable) == true) {
             if let detail = viewModel.detail, isEditable(detail) {
-                Button {
-                    confirmCompletion = true
-                } label: {
-                    HStack(spacing: 10) {
-                        if viewModel.isSubmitting { ProgressView().tint(.white) }
-                        Label(viewModel.isSubmitting ? "Saving…" : "Review \(transferTitle.lowercased())", systemImage: "checklist")
-                            .fontWeight(.semibold)
-                    }.frame(maxWidth: .infinity, minHeight: 28)
-                }
-                .workplaceProminentControl()
-                .controlSize(.large)
-                .frame(maxWidth: .infinity)
-                .disabled(viewModel.isLoading || viewModel.isSubmitting || viewModel.needsRefresh)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+                transferActions(for: detail)
             }
         }
         .confirmationDialog("Complete this transfer in Odoo?", isPresented: $confirmCompletion, titleVisibility: .visible) {
             Button("Complete transfer") { submitValidate() }
+                .disabled(!canUpdate)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(completionBlockers(in: viewModel.detail).isEmpty
-                 ? "Odoo will verify quantities, lots and whether a backorder decision is needed."
-                 : "Resolve the highlighted lot or serial issues first.")
+            Text("Odoo will verify quantities, lots and whether a backorder decision is needed.")
         }
         .task {
             await viewModel.load(apiClient: apiProvider.client, pickingId: pickingId)
@@ -215,8 +199,7 @@ struct InventoryDetailView: View {
         .sheet(isPresented: $showReturn) { TransferReturnSheet(pickingId: pickingId) }
         .sheet(isPresented: $showScanner) {
             BarcodeScannerView { code in
-                barcodeInput = code
-                return await submitScannedCode(code)
+                await submitScannedCode(code)
             }
         }
         .sheet(item: $selectedLine) { line in
@@ -257,7 +240,9 @@ struct InventoryDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Create backorder") { submitValidate(policy: .create) }
+                .disabled(!canUpdate)
             Button("Finish without backorder", role: .destructive) { submitValidate(policy: .cancel) }
+                .disabled(!canUpdate)
             Button("Keep reviewing", role: .cancel) {}
         } message: {
             Text(viewModel.backorderMessage ?? "Some requested quantities remain. Choose how Odoo should handle them.")
@@ -268,41 +253,78 @@ struct InventoryDetailView: View {
         )) { message in
             Alert(title: Text("Notice"), message: Text(message.text), dismissButton: .default(Text("OK")))
         }
-        .onChange(of: viewModel.lastScanStatus) { status in
+        .onChange(of: viewModel.lastScanStatus) { _, status in
             guard let status else { return }
             playFeedback(for: status)
             viewModel.lastScanStatus = nil
         }
     }
 
+    private var canUpdate: Bool {
+        networkMonitor.isOnline && !viewModel.isLoading && !viewModel.isSubmitting && !viewModel.needsRefresh
+    }
+
+    @ViewBuilder
+    private func transferActions(for detail: PickingDetail) -> some View {
+        if viewModel.isSubmitting || viewModel.isLoading {
+            ProgressView(viewModel.isSubmitting ? "Saving…" : "Refreshing quantities…")
+                .frame(maxWidth: .infinity, minHeight: 44)
+        } else if !networkMonitor.isOnline {
+            Label("Reconnect to scan or review this \(transferTitle.lowercased()).", systemImage: "wifi.slash")
+                .font(.subheadline).foregroundStyle(WorkplaceTheme.attention)
+        } else if viewModel.needsRefresh {
+            Button {
+                Task { await viewModel.load(apiClient: apiProvider.client, pickingId: pickingId) }
+            } label: {
+                Label("Refresh quantities", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: .infinity, minHeight: 28)
+            }
+            .workplaceProminentControl()
+        } else if let line = detail.lines.first(where: { $0.transferReviewIssue != nil }),
+                  let issue = line.transferReviewIssue {
+            VStack(spacing: 8) {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.subheadline).foregroundStyle(WorkplaceTheme.attention)
+                    .lineLimit(2)
+                if detail.pickingTypeCode == "incoming" {
+                    Button { selectedLine = line } label: {
+                        Label("Edit item", systemImage: "pencil").frame(maxWidth: .infinity, minHeight: 28)
+                    }
+                    .workplaceProminentControl()
+                    .accessibilityLabel("Edit \(line.productName)")
+                }
+            }
+        } else {
+            Button { confirmCompletion = true } label: {
+                Label("Review \(transferTitle.lowercased())", systemImage: "checklist")
+                    .fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 28)
+            }
+            .workplaceProminentControl()
+        }
+    }
+
     private func submitScan() {
-        let code = barcodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
+        let entry = barcodeInput
+        let code = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canUpdate, !code.isEmpty else { return }
         Task {
-            _ = await viewModel.scan(
-                apiClient: apiProvider.client,
-                pickingId: pickingId,
-                code: code,
-                isOnline: networkMonitor.isOnline
-            )
-            barcodeInput = ""
+            if await submitScannedCode(code), barcodeInput == entry { barcodeInput = "" }
         }
     }
 
     private func submitScannedCode(_ code: String) async -> Bool {
-        let saved = await viewModel.scan(
+        await viewModel.scan(
             apiClient: apiProvider.client,
             pickingId: pickingId,
             code: code,
             isOnline: networkMonitor.isOnline
         )
-        if saved { barcodeInput = "" }
-        return saved
     }
 
     private func submitValidate(policy: BackorderPolicy = .ask) {
-        guard completionBlockers(in: viewModel.detail).isEmpty else {
-            viewModel.lastWarning = "Add the required lot or serial details before completing this transfer."
+        guard canUpdate, let detail = viewModel.detail, isEditable(detail) else { return }
+        if let issue = detail.lines.lazy.compactMap(\.transferReviewIssue).first {
+            viewModel.lastWarning = issue
             return
         }
         Task {
@@ -313,25 +335,6 @@ struct InventoryDetailView: View {
                 backorderPolicy: policy
             )
         }
-    }
-
-    private func completionBlockers(in detail: PickingDetail?) -> [String] {
-        guard let detail else { return [] }
-        return detail.lines.compactMap { line in
-            guard line.qtyDone > 0 else { return nil }
-            if (line.tracking == "lot" || line.tracking == "serial") && line.lotId == nil && line.lotName?.isEmpty != false {
-                return "\(line.productName) needs a \(line.tracking == "serial" ? "serial number" : "lot")."
-            }
-            if line.tracking == "serial" && line.qtyDone != 1 {
-                return "\(line.productName) serial quantity must be 1."
-            }
-            return nil
-        }
-    }
-
-    private func unstartedMoves(in detail: PickingDetail) -> [PickingMove] {
-        let representedMoveIds = Set(detail.lines.compactMap(\.moveId))
-        return (detail.moves ?? []).filter { !representedMoveIds.contains($0.id) && $0.qtyDone == 0 }
     }
 
     private var transferTitle: String {
@@ -359,6 +362,34 @@ struct InventoryDetailView: View {
             if hapticsEnabled { generator.notificationOccurred(.error) }
             AudioServicesPlaySystemSound(1073)
         }
+    }
+}
+
+extension PickingDetail {
+    var movesForReceiptEntry: [PickingMove] {
+        guard pickingTypeCode == "incoming", !["done", "cancel"].contains(state) else { return [] }
+        // The create-line response updates lines immediately. The move total can stay
+        // at its old value until refresh. Edit any incomplete line before adding more.
+        let byMove = Dictionary(grouping: lines, by: \.moveId)
+        return (moves ?? []).filter { move in
+            guard let existing = byMove[move.id] else { return move.qtyDone == 0 }
+            guard move.tracking == "serial", existing.allSatisfy({ $0.qtyDone == 1 && $0.transferReviewIssue == nil })
+            else { return false }
+            return max(Double(existing.count), move.qtyDone) < move.qtyDemanded
+        }
+    }
+}
+
+extension PickingLine {
+    var transferReviewIssue: String? {
+        guard qtyDone > 0 else { return nil }
+        if (tracking == "lot" || tracking == "serial") && lotId == nil && lotName?.isEmpty != false {
+            return "\(productName) needs a \(tracking == "serial" ? "serial number" : "lot")."
+        }
+        if tracking == "serial" && qtyDone != 1 {
+            return "Use a quantity of 1 per serial number for \(productName)."
+        }
+        return nil
     }
 }
 
@@ -411,7 +442,7 @@ private struct ReceiptMoveEditor: View {
                             .submitLabel(.done)
                             .onSubmit { focusedField = nil }
                         if move.tracking == "serial" {
-                            Text("Receive one serial at a time. Use Receive product again for the next serial.")
+                            Text("Save one serial number at a time. If more are expected, choose Receive next serial.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                     }

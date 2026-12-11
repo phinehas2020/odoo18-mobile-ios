@@ -1,8 +1,51 @@
 import Foundation
 
+extension ManufacturingOrder {
+    var needsAttention: Bool { attentionReason != nil || state == "to_close" }
+}
+
+struct ManufacturingFilters {
+    enum Status: Hashable {
+        case all, attention, state(String)
+
+        func includes(_ order: ManufacturingOrder) -> Bool {
+            switch self {
+            case .all: return true
+            case .attention: return order.needsAttention
+            case .state(let state): return order.state == state
+            }
+        }
+    }
+
+    var dueOnly = false
+    var status: Status = .all
+    var search = ""
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isActive: Bool { dueOnly || status != .all || !query.isEmpty }
+
+    // The server applies the date range before limiting the result to 200 orders.
+    func matching(_ orders: [ManufacturingOrder]) -> [ManufacturingOrder] {
+        let text = query
+        return orders.filter { order in
+            status.includes(order) &&
+            (text.isEmpty || order.name.localizedCaseInsensitiveContains(text) ||
+             order.productName?.localizedCaseInsensitiveContains(text) == true)
+        }
+    }
+
+    func statuses(in orders: [ManufacturingOrder]) -> [String] {
+        var statuses = Set(orders.map(\.state))
+        // Keep a valid selection even when a refresh or date filter removes the last match.
+        if case .state(let selected) = status { statuses.insert(selected) }
+        return statuses.sorted()
+    }
+}
+
 @MainActor
 final class ManufacturingViewModel: ObservableObject {
     @Published var orders: [ManufacturingOrder] = []
+    @Published private(set) var loadedDueOnly: Bool?
     @Published var isLoading = false
     @Published var errorMessage: String?
 
@@ -13,11 +56,15 @@ final class ManufacturingViewModel: ObservableObject {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            orders = try await client.send(Endpoint(path: "/api/v1/manufacturing/orders", method: "GET", queryItems: [
+            let result: [ManufacturingOrder] = try await client.send(Endpoint(path: "/api/v1/manufacturing/orders", method: "GET", queryItems: [
                 URLQueryItem(name: "attention", value: dueOnly ? "due_or_late" : "all"),
                 URLQueryItem(name: "limit", value: "200")
             ]))
+            try Task.checkCancellation()
+            orders = result
+            loadedDueOnly = dueOnly
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = "Couldn’t load manufacturing orders. " + APIClient.failureMessage(error)
         }
     }

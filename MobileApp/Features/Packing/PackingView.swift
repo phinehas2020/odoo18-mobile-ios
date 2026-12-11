@@ -67,33 +67,20 @@ private struct PackingWorkspaceView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 Section {
+                    if textSize.isAccessibilitySize, let instruction = checklistInstruction(for: detail) {
+                        Text(instruction).font(.subheadline).foregroundStyle(.secondary)
+                    }
                     ForEach(detail.items) { item in
-                        PackingItemRow(item: item, editable: model.canEdit && networkMonitor.isOnline) {
-                            Task {
-                                await model.setQuantity(lineId: item.lineId, quantity: item.isConfirmed ? 0 : item.requiredQuantity,
-                                                        client: apiProvider.client, online: networkMonitor.isOnline)
-                            }
+                        PackingItemRow(item: item, editable: model.hasEditableChecklist, saving: model.savingLineId == item.lineId) {
+                            Task { await toggle(item) }
                         }
+                        .disabled(model.hasEditableChecklist && (!model.canEdit || !networkMonitor.isOnline))
                         .listRowBackground(WorkplaceTheme.surface)
                         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                     }
                 } header: {
-                    let headerLayout = textSize.isAccessibilitySize
-                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-                        : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
-                    headerLayout {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Products").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                            if model.canEdit && !textSize.isAccessibilitySize {
-                                Text("Tap an item when packed").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        if !isPreviewOnly && detail.workflowVersion != "legacy_print" {
-                            Text("\(detail.items.filter(\.isConfirmed).count) / \(detail.items.count) picked")
-                                .font(.caption).monospacedDigit()
-                        }
-                    }.textCase(nil).padding(.vertical, 6)
+                    PackingChecklistHeader(detail: detail, showProgress: !isPreviewOnly && detail.workflowVersion == "packing_v1",
+                                           instruction: textSize.isAccessibilitySize ? nil : checklistInstruction(for: detail))
                 }
                 if detail.boxCount > 1 {
                     Section("Boxes in this order") {
@@ -131,12 +118,12 @@ private struct PackingWorkspaceView: View {
                 }
                 Section {
                     VStack(alignment: .leading, spacing: 28) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Scan a shipping label").font(.title2.weight(.semibold))
-                            Text("See this box’s products and quantities.").font(.subheadline).foregroundStyle(.secondary)
-                        }
+                        WorkplaceHeader(title: isPreviewOnly ? "Look inside a box" : "Pack a box",
+                                        subtitle: "Scan the tracking barcode to see what goes inside.",
+                                        symbol: "shippingbox")
                         Button { scanMode = .lookup } label: {
                             Label("Scan shipping label", systemImage: "viewfinder")
+                                .frame(maxWidth: .infinity, minHeight: 28)
                         }.workplaceProminentControl()
                             .disabled(!model.canUsePacking || model.isBusy || !networkMonitor.isOnline)
                             .accessibilityIdentifier("packing-open-label")
@@ -163,7 +150,7 @@ private struct PackingWorkspaceView: View {
                     }
                 }
             }
-            if model.isBusy {
+            if model.isBusy && model.savingLineId == nil {
                 Section { ProgressView("Checking packing details…").padding(.vertical, 10) }
             }
         }
@@ -190,7 +177,7 @@ private struct PackingWorkspaceView: View {
                             if model.beginFinish() { scanMode = .finish }
                         } label: {
                             if textSize.isAccessibilitySize {
-                                Text("Finish box \(detail.boxNumber)").frame(maxWidth: .infinity, minHeight: 28)
+                                Text("Scan to finish").frame(maxWidth: .infinity, minHeight: 28)
                             } else {
                                 Label("Scan to finish box \(detail.boxNumber)", systemImage: "barcode.viewfinder")
                                     .fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 28)
@@ -241,6 +228,26 @@ private struct PackingWorkspaceView: View {
                             userId: authStore.user?.id ?? 0, companyId: companyId, shipmentId: shipmentId)
     }
 
+    private func toggle(_ item: PackingItem) async {
+        let saved = await model.setQuantity(lineId: item.lineId, quantity: item.isConfirmed ? 0 : item.requiredQuantity,
+                                            client: apiProvider.client, online: networkMonitor.isOnline)
+        guard saved else { return }
+        Haptics.play(item.isConfirmed ? .selection : .tap)
+        if model.canFinish && networkMonitor.isOnline {
+            UIAccessibility.post(notification: .announcement, argument: "All products picked. Scan the same label to finish.")
+        }
+    }
+
+    private func checklistInstruction(for detail: PackingDetail) -> String? {
+        guard model.hasEditableChecklist, networkMonitor.isOnline, !detail.items.isEmpty else { return nil }
+        if detail.canFinish && (textSize.isAccessibilitySize || verticalSizeClass == .compact) {
+            return "All picked. Scan the same label to finish."
+        }
+        return detail.allItemsConfirmed
+            ? "Tap a checked product to undo."
+            : "Tap each product after packing the full quantity."
+    }
+
     private func packingStep(_ number: String, title: String, detail: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
             Text(number).font(.caption.monospaced().weight(.medium))
@@ -262,13 +269,16 @@ private struct PackingWorkspaceView: View {
 
     private func finishReason(for detail: PackingDetail) -> String {
         if !networkMonitor.isOnline { return "Reconnect to finish." }
-        if model.isBusy { return "Saving confirmation…" }
+        if model.savingLineId != nil { return "Saving confirmation…" }
+        if model.isBusy { return "Checking packing details…" }
+        if !detail.canEdit && !detail.canFinish { return "Ask a supervisor to check this box." }
         if !detail.allItemsConfirmed {
             let remaining = detail.items.filter { !$0.isConfirmed }.count
+            if remaining == 0 { return "Ask a supervisor to check the product quantities." }
             return remaining == 1 ? "1 product left to confirm" : "\(remaining) products left to confirm"
         }
         if !model.canFinish { return "Finishing is unavailable. Ask a supervisor." }
-        return "Scan this box’s label to finish."
+        return "All picked. Scan the same label to finish."
     }
 
     @ViewBuilder
@@ -390,11 +400,55 @@ private struct PackingLabelDetails: View {
     }
 }
 
+private struct PackingChecklistHeader: View {
+    let detail: PackingDetail
+    let showProgress: Bool
+    let instruction: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        let total = detail.items.count
+        let picked = detail.items.filter(\.isConfirmed).count
+        let tint = detail.allItemsConfirmed && !detail.needsReview ? WorkplaceTheme.success : WorkplaceTheme.accent
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+        VStack(alignment: .leading, spacing: 7) {
+            layout {
+                Text("Products").font(.subheadline.weight(.semibold)).foregroundStyle(Color(uiColor: .label))
+                if showProgress && total > 0 {
+                    if !textSize.isAccessibilitySize { Spacer(minLength: 0) }
+                    Text("\(picked) of \(total) picked")
+                        .font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(tint)
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : .snappy, value: picked)
+                }
+            }
+            if showProgress && total > 0 {
+                ProgressView(value: Double(picked), total: Double(total))
+                    .tint(tint)
+                    .animation(reduceMotion ? nil : .snappy, value: picked)
+                    .accessibilityHidden(true)
+            }
+            if let instruction {
+                Text(instruction).font(.subheadline).foregroundStyle(Color(uiColor: .label))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .textCase(nil).padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
 struct PackingItemRow: View {
     let item: PackingItem
     let editable: Bool
+    var saving = false
     let onToggle: () -> Void
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var package: String? {
         guard let variant = item.variantTitle, !variant.isEmpty, variant != "Default Title" else { return nil }
@@ -409,7 +463,7 @@ struct PackingItemRow: View {
                     .accessibilityIdentifier("packing-item-\(item.lineId)")
                     .accessibilityLabel(item.isConfirmed ? "Undo confirmation for \(item.displayTitle)"
                                         : "Confirm all \(item.requiredQuantity.formatted()) \(item.displayTitle) picked")
-                    .accessibilityValue("\(item.confirmedQuantity.formatted()) of \(item.requiredQuantity.formatted()) picked")
+                    .accessibilityValue(saving ? "Saving" : "\(item.confirmedQuantity.formatted()) of \(item.requiredQuantity.formatted()) picked")
             } else { content.accessibilityElement(children: .combine) }
         }
     }
@@ -419,7 +473,11 @@ struct PackingItemRow: View {
             if editable || item.isConfirmed {
                 Image(systemName: item.isConfirmed ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 24, weight: .regular))
-                    .foregroundStyle(item.isConfirmed ? WorkplaceTheme.accent : Color.secondary)
+                    .foregroundStyle(item.isConfirmed ? WorkplaceTheme.success : Color.secondary)
+                    .frame(width: 28, height: 28)
+                    .symbolEffect(.bounce, options: .nonRepeating, value: !reduceMotion && item.isConfirmed)
+                    .opacity(saving ? 0 : 1)
+                    .overlay { if saving { ProgressView().tint(WorkplaceTheme.accent) } }
                     .padding(.top, 3).accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -429,9 +487,7 @@ struct PackingItemRow: View {
                 if let sku = item.sku, !sku.isEmpty {
                     Text("SKU \(sku)").font(.caption2.monospaced()).foregroundStyle(.secondary)
                 }
-                if item.isConfirmed {
-                    Text("Picked").font(.caption.weight(.medium)).foregroundStyle(WorkplaceTheme.accent)
-                } else if item.confirmedQuantity > 0 {
+                if !item.isConfirmed && item.confirmedQuantity > 0 {
                     Text("\(item.confirmedQuantity.formatted()) picked · \(item.remainingQuantity.formatted()) left")
                         .font(.caption).foregroundStyle(WorkplaceTheme.attention).monospacedDigit()
                 }
@@ -443,11 +499,19 @@ struct PackingItemRow: View {
     }
 
     private var quantity: some View {
-        Text("×\(item.requiredQuantity.formatted())")
-            .font(.title3.weight(.semibold)).monospacedDigit()
-            .foregroundStyle(.primary)
-            .fixedSize().padding(.top, 1)
-            .accessibilityLabel("Required quantity: \(item.requiredQuantity.formatted())")
+        VStack(alignment: textSize.isAccessibilitySize ? .leading : .trailing, spacing: 4) {
+            Text("×\(item.requiredQuantity.formatted())")
+                .font(.title3.weight(.semibold)).monospacedDigit()
+                .foregroundStyle(.primary)
+                .fixedSize().padding(.top, 1)
+                .accessibilityLabel("Required quantity: \(item.requiredQuantity.formatted())")
+            if editable || item.isConfirmed {
+                Text(item.isConfirmed ? "Picked" : "To pick")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(item.isConfirmed ? WorkplaceTheme.success : Color.secondary)
+                    .fixedSize()
+            }
+        }
     }
 }
 

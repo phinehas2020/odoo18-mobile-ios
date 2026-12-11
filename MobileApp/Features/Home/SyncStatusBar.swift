@@ -1,12 +1,12 @@
 import SwiftUI
 
 enum WorkplaceTheme {
-    static let accent = adaptive(light: UIColor(red: 0.0, green: 0.30, blue: 0.70, alpha: 1),
-                                 dark: UIColor(red: 0.45, green: 0.72, blue: 1, alpha: 1))
+    static let accent = adaptive(light: UIColor(red: 0.04, green: 0.34, blue: 0.30, alpha: 1),
+                                 dark: UIColor(red: 0.45, green: 0.83, blue: 0.73, alpha: 1))
     static let canvas = Color(uiColor: .systemGroupedBackground)
     static let surface = Color(uiColor: .secondarySystemGroupedBackground)
     static let rule = Color(uiColor: .separator)
-    static let buttonFill = Color(uiColor: UIColor(red: 0.0, green: 0.30, blue: 0.70, alpha: 1))
+    static let buttonFill = Color(uiColor: UIColor(red: 0.04, green: 0.34, blue: 0.30, alpha: 1))
     static let dangerFill = Color(uiColor: UIColor { traits in
         traits.accessibilityContrast == .high
             ? UIColor(red: 0.52, green: 0.08, blue: 0.10, alpha: 1)
@@ -18,7 +18,15 @@ enum WorkplaceTheme {
                                     dark: UIColor(red: 0.93, green: 0.76, blue: 0.40, alpha: 1))
     static let danger = adaptive(light: UIColor(red: 0.72, green: 0.14, blue: 0.16, alpha: 1),
                                  dark: UIColor(red: 1, green: 0.56, blue: 0.53, alpha: 1))
-    static let information = accent
+    static let information = adaptive(light: UIColor(red: 0.12, green: 0.32, blue: 0.59, alpha: 1),
+                                      dark: UIColor(red: 0.57, green: 0.76, blue: 1, alpha: 1))
+    static let plum = adaptive(light: UIColor(red: 0.45, green: 0.25, blue: 0.51, alpha: 1),
+                               dark: UIColor(red: 0.85, green: 0.69, blue: 0.97, alpha: 1))
+    static let paper = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.062, green: 0.083, blue: 0.078, alpha: 1)
+            : UIColor(red: 0.975, green: 0.969, blue: 0.945, alpha: 1)
+    })
 
     private static func adaptive(light: UIColor, dark: UIColor) -> Color {
         Color(uiColor: UIColor { traits in
@@ -73,12 +81,18 @@ struct WorkplaceActionLabel: View {
     var subtitle: String? = nil
     let symbol: String
     var emphasized = false
+    var tint: Color = WorkplaceTheme.accent
     @Environment(\.dynamicTypeSize) private var textSize
     var body: some View {
         HStack(spacing: 14) {
-            if !textSize.isAccessibilitySize { WorkplaceIcon(symbol: symbol) }
+            if !textSize.isAccessibilitySize {
+                WorkplaceIcon(symbol: symbol, tint: emphasized ? .white : tint)
+                    .padding(3)
+                    .background(emphasized ? WorkplaceTheme.buttonFill : tint.opacity(0.11),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.body).foregroundStyle(.primary)
+                Text(title).font(.body.weight(emphasized ? .semibold : .medium)).foregroundStyle(.primary)
                 if let subtitle {
                     Text(subtitle).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

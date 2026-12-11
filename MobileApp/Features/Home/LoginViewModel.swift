@@ -10,12 +10,30 @@ final class LoginViewModel: ObservableObject {
     @Published var showCompanyPicker = false
 
     private var pendingResponse: AuthTokensResponse?
+    private var username: String { login.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var canSubmit: Bool { !isLoading && !username.isEmpty && !password.isEmpty }
+
+    static func signInMessage(_ error: Error) -> String {
+        switch error {
+        case APIError.httpStatus(401), APIError.rejected(401, _):
+            return "Check your email or username and password, then try again."
+        case APIError.httpStatus(403), APIError.rejected(403, _):
+            return "Ask your manager to check access for this device."
+        case APIError.httpStatus(429):
+            return "Too many sign-in attempts. Wait a few minutes and try again."
+        case let error as URLError where error.code == .notConnectedToInternet:
+            return "You’re offline. Reconnect and try again."
+        default:
+            return "We couldn’t reach your workspace. Check your connection and try again."
+        }
+    }
 
     func submit(
         serverURL: URL?,
         database: String,
         authStore: AuthStore
     ) async {
+        guard canSubmit else { return }
         guard let serverURL else {
             errorMessage = "Server URL required"
             return
@@ -33,7 +51,7 @@ final class LoginViewModel: ObservableObject {
         let client = APIClient(baseURL: serverURL, authStore: authStore)
         let payload = LoginRequest(
             db: database,
-            login: login,
+            login: username,
             password: password,
             deviceId: DeviceStore.shared.deviceId,
             deviceName: DeviceStore.shared.deviceName,
@@ -47,7 +65,7 @@ final class LoginViewModel: ObservableObject {
                 queryItems: [URLQueryItem(name: "db", value: database)],
                 body: body
             )
-            let response: AuthTokensResponse = try await client.send(endpoint)
+            let response: AuthTokensResponse = try await client.send(endpoint, retryOnAuth: false)
             if response.companies.count > 1 {
                 pendingResponse = response
                 pendingCompanies = response.companies
@@ -62,8 +80,7 @@ final class LoginViewModel: ObservableObject {
                 )
             }
         } catch {
-            print("Login Error: \(error)")
-            errorMessage = "Login failed: \(error.localizedDescription)"
+            errorMessage = Self.signInMessage(error)
         }
     }
 
@@ -97,7 +114,7 @@ final class LoginViewModel: ObservableObject {
             )
             let body = try DateCoding.encoder.encode(payload)
             let endpoint = Endpoint(path: "/api/v1/auth/refresh", method: "POST", body: body)
-            let response: AuthTokensResponse = try await client.send(endpoint)
+            let response: AuthTokensResponse = try await client.send(endpoint, retryOnAuth: false)
             authStore.setSession(
                 accessToken: response.accessToken,
                 refreshToken: response.refreshToken,
@@ -109,8 +126,7 @@ final class LoginViewModel: ObservableObject {
             pendingCompanies = []
             showCompanyPicker = false
         } catch {
-            print("Company Selection Error: \(error)")
-            errorMessage = "Company selection failed: \(error.localizedDescription)"
+            errorMessage = "Check your connection and try opening this workplace again."
         }
     }
 }

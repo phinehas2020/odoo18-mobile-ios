@@ -21,11 +21,8 @@ struct HomeView: View {
 
     init(initialTab: String = "home") { _tab = State(initialValue: initialTab) }
 
-    private var hasInventory: Bool { viewModel.items.contains { $0.key == "inventory" } }
-    private var hasManufacturing: Bool { viewModel.items.contains { $0.key == "manufacturing" } }
-    private var hasPacking: Bool { viewModel.items.contains { $0.key == "packing" && $0.native } }
-    /// Odoo's To-Do app (`project_todo`) is handled natively instead of in a web view.
-    static func isTodo(_ item: MenuItem) -> Bool { ["project_todo", "todo"].contains(item.key) }
+    private var directory: WorkspaceDirectory { viewModel.directory }
+    static func isTodo(_ item: MenuItem) -> Bool { item.isTodo }
 
     private struct ChatRefreshKey: Hashable { let client: ObjectIdentifier?; let active, online, visible: Bool }
 
@@ -51,7 +48,12 @@ struct HomeView: View {
             await syncEngine.refresh()
         }
         .onChange(of: networkMonitor.isOnline) { _, online in
-            if online { Task { await syncEngine.refresh() } }
+            if online {
+                Task {
+                    if !viewModel.hasLoaded || viewModel.errorMessage != nil { await reload() }
+                    await syncEngine.refresh()
+                }
+            }
         }
         .onContinueUserActivity("INSendMessageIntent") { activity in
             // Someone tapped a conversation Siri suggested.
@@ -88,29 +90,33 @@ struct HomeView: View {
             }
         }
     }
+    // A notification can select a tab before the menu arrives.
+    private var showWork: Bool { tab == "work" || directory.hasManufacturing || directory.hasInventory }
+    private var showWarehouse: Bool { tab == "warehouse" || !directory.warehouse.isEmpty }
+
     @ViewBuilder
     private var workspaceTabs: some View {
         if #available(iOS 18, *) {
             TabView(selection: $tab) {
                 Tab("Home", systemImage: "house", value: "home") { homeWorkspace }
-                Tab("Work", systemImage: "checklist", value: "work") { workWorkspace }
+                if showWork { Tab("Work", systemImage: "checklist", value: "work") { workWorkspace } }
                 if chatStore.isAvailable {
                     Tab("Chat", systemImage: "bubble.left.and.bubble.right", value: "chat") { chatWorkspace }
                         .badge(chatStore.unreadTotal)
                 }
-                Tab("Warehouse", systemImage: "shippingbox", value: "warehouse") { warehouseWorkspace }
-                Tab("More", systemImage: "ellipsis.circle", value: "more") { moreWorkspace }
+                if showWarehouse { Tab("Warehouse", systemImage: "shippingbox", value: "warehouse") { warehouseWorkspace } }
+                Tab("Apps", systemImage: "square.grid.2x2", value: "more") { moreWorkspace }
             }
         } else {
             TabView(selection: $tab) {
                 homeWorkspace.tabItem { Label("Home", systemImage: "house") }.tag("home")
-                workWorkspace.tabItem { Label("Work", systemImage: "checklist") }.tag("work")
+                if showWork { workWorkspace.tabItem { Label("Work", systemImage: "checklist") }.tag("work") }
                 if chatStore.isAvailable {
                     chatWorkspace.tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }.tag("chat")
                         .badge(chatStore.unreadTotal)
                 }
-                warehouseWorkspace.tabItem { Label("Warehouse", systemImage: "shippingbox") }.tag("warehouse")
-                moreWorkspace.tabItem { Label("More", systemImage: "ellipsis.circle") }.tag("more")
+                if showWarehouse { warehouseWorkspace.tabItem { Label("Warehouse", systemImage: "shippingbox") }.tag("warehouse") }
+                moreWorkspace.tabItem { Label("Apps", systemImage: "square.grid.2x2") }.tag("more")
             }
         }
     }
@@ -121,11 +127,12 @@ struct HomeView: View {
                 switch key {
                 case "work": tab = "work"; workPath = NavigationPath()
                 case "warehouse": tab = "warehouse"
-                case "more": tab = "more"
+                case "more": search = ""; morePath = NavigationPath(); tab = "more"
                 default: homePath.append(key)
                 }
             }
             .id("\(authStore.user?.id ?? 0)-\(authStore.user?.companyId ?? 0)-\(apiProvider.client.map { String(describing: ObjectIdentifier($0)) } ?? "none")")
+            .navigationDestination(for: FulfillmentFilter.self) { UnfulfilledOrdersView(initialFilter: $0) }
             .navigationDestination(for: String.self) { destination($0) }
             .navigationDestination(for: DeepLink.self) { deepDestination($0) }
         }
@@ -142,12 +149,12 @@ struct HomeView: View {
     private var workWorkspace: some View {
         NavigationStack(path: $workPath) {
             Group {
-                if hasManufacturing && authStore.user?.isAdmin == true { AdminWorkOverview() }
-                else if hasManufacturing { ManufacturingView(workOrdersFirst: true) }
-                else if hasInventory { InventoryView() }
+                if directory.hasManufacturing && authStore.user?.isAdmin == true { AdminWorkOverview() }
+                else if directory.hasManufacturing { ManufacturingView(workOrdersFirst: true) }
+                else if directory.hasInventory { InventoryView() }
                 else if viewModel.isLoading { ProgressView("Loading your work…") }
                 else if let message = viewModel.errorMessage { LoadFailureView(message: message) { Task { await reload() } } }
-                else { ContentUnavailableView("No assigned workspace", systemImage: "checklist", description: Text("Your available apps are in More.")) }
+                else { ContentUnavailableView("No assigned workspace", systemImage: "checklist", description: Text("Open Apps to see your available tools.")) }
             }
             .navigationDestination(for: String.self) { destination($0) }
             .navigationDestination(for: DeepLink.self) { deepDestination($0) }
@@ -155,32 +162,28 @@ struct HomeView: View {
     }
 
     private var warehouseWorkspace: some View {
-        NavigationStack(path: $warehousePath) {
+        let entries = directory.warehouse
+        return NavigationStack(path: $warehousePath) {
             List {
-                if hasPacking {
-                    Section("Shipping") {
-                        taskLink("Pack orders", subtitle: "Scan a shipping label", symbol: "barcode.viewfinder", key: "packing")
-                    }
+                if directory.hasPacking {
+                    Section("Shipping") { ForEach(entries.filter { $0.id == "packing" }) { taskLink($0) } }
                 }
-                if hasInventory {
-                    Section("Stock movement") {
-                        taskLink("Receipts", subtitle: "Receive incoming goods", symbol: "tray.and.arrow.down", key: "receipts")
-                        taskLink("Deliveries", subtitle: "Pick and ship orders", symbol: "shippingbox", key: "deliveries")
-                        taskLink("Internal transfers", subtitle: "Move between locations", symbol: "arrow.left.arrow.right", key: "internal")
+                if directory.hasInventory {
+                    Section("Move stock") {
+                        ForEach(entries.filter { ["receipts", "deliveries", "internal"].contains($0.id) }) { taskLink($0) }
                     }
                     Section("Stock records") {
-                        taskLink("On hand", subtitle: "Availability, counts and scrap", symbol: "square.stack.3d.up", key: "stock")
-                        taskLink("History & returns", subtitle: "Completed transfers", symbol: "clock.arrow.circlepath", key: "history")
-                        taskLink("My transfers", subtitle: "Ready and assigned to you", symbol: "person.crop.rectangle", key: "inventory")
+                        ForEach(entries.filter { ["stock", "history", "inventory"].contains($0.id) }) { taskLink($0) }
                     }
-                } else if !hasPacking { ContentUnavailableView("Warehouse unavailable", systemImage: "shippingbox") }
-                if let message = viewModel.errorMessage { LoadFailureView(message: message) { Task { await reload() } } }
+                }
+                menuStatus
+                if entries.isEmpty && !viewModel.isLoading && viewModel.errorMessage == nil {
+                    ContentUnavailableView("Warehouse unavailable", systemImage: "shippingbox")
+                }
             }
             .listStyle(.insetGrouped)
-
             .workplaceScreen()
             .navigationTitle("Warehouse")
-            .navigationBarTitleDisplayMode(.large)
             .refreshable { await reload() }
             .navigationDestination(for: String.self) { destination($0) }
             .navigationDestination(for: DeepLink.self) { deepDestination($0) }
@@ -188,51 +191,84 @@ struct HomeView: View {
     }
 
     private var moreWorkspace: some View {
-        NavigationStack(path: $morePath) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let directory = self.directory
+        let apps = directory.apps.filter { $0.matches(query) }
+        let chat = chatStore.isAvailable && WorkspaceDirectory.chat.matches(query)
+        let warehouse = directory.warehouse.filter { $0.matches(query) || "warehouse".localizedCaseInsensitiveContains(query) }
+        let web = directory.web.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) }
+        let settings = WorkspaceDirectory.settings.matches(query)
+        return NavigationStack(path: $morePath) {
             List {
-                if hasManufacturing && matches("Manufacturing") {
-                    Section { taskLink("Manufacturing", subtitle: "Plan and create production", symbol: "gearshape.2", key: "manufacturing") }
-                }
-                Section("Apps") {
-                    ForEach(viewModel.items.filter { !["inventory", "manufacturing", "packing", "settings"].contains($0.key) && matches($0.label) }) { item in
-                        if item.native && item.key == "sales" {
-                            NavigationLink(value: item.key) { WorkplaceActionLabel(title: item.label, subtitle: "Customers and sales orders", symbol: "cart") }
-                        } else if Self.isTodo(item) {
-                            NavigationLink(value: "todo") { WorkplaceActionLabel(title: item.label, subtitle: "Your personal tasks", symbol: "checklist") }
-                        } else if item.webURL != nil {
-                            Button { selectedWebModule = item } label: {
-                                HStack {
-                                    WorkplaceActionLabel(title: item.label, symbol: "square.grid.2x2")
-                                    Image(systemName: "arrow.up.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                }
-                                .frame(minHeight: 44)
+                menuStatus
+                if !apps.isEmpty || chat {
+                    Section("At the mill") {
+                        ForEach(apps) { taskLink($0) }
+                        if chat {
+                            Button {
+                                chatPath = NavigationPath()
+                                tab = "chat"
+                            } label: {
+                                let entry = WorkspaceDirectory.chat
+                                WorkplaceActionLabel(title: entry.title, subtitle: entry.subtitle, symbol: entry.symbol)
                             }
                         }
                     }
                 }
-                Section {
-                    NavigationLink(value: "settings") { WorkplaceActionLabel(title: "Settings", subtitle: "Account, connection, and help", symbol: "gearshape") }
-                } footer: {
-                    Label(networkMonitor.isOnline ? "Connected" : "Offline", systemImage: networkMonitor.isOnline ? "checkmark.icloud" : "wifi.slash")
+                if !warehouse.isEmpty {
+                    Section("Warehouse") { ForEach(warehouse) { taskLink($0) } }
+                }
+                if !web.isEmpty {
+                    Section("Odoo web apps") {
+                        ForEach(web) { item in
+                            Button { selectedWebModule = item } label: {
+                                HStack {
+                                    WorkplaceActionLabel(title: item.label, symbol: "globe")
+                                    Image(systemName: "arrow.up.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                }
+                                .frame(minHeight: 44)
+                            }.accessibilityHint("Opens in a web view")
+                        }
+                    }
+                }
+                if settings {
+                    Section {
+                        taskLink(WorkspaceDirectory.settings)
+                    } footer: {
+                        Label(networkMonitor.isOnline ? "Connected" : "Offline", systemImage: networkMonitor.isOnline ? "checkmark.icloud" : "wifi.slash")
+                    }
+                } else if !chat && apps.isEmpty && warehouse.isEmpty && web.isEmpty && !viewModel.isLoading && viewModel.errorMessage == nil {
+                    ContentUnavailableView.search(text: query)
                 }
             }
             .workplaceScreen()
             .listStyle(.insetGrouped)
-            .navigationTitle("More")
-            .searchable(text: $search, prompt: "Find an app")
+            .navigationTitle("All apps")
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find an app or task")
+            .refreshable { await reload() }
             .navigationDestination(for: String.self) { destination($0) }
             .navigationDestination(for: DeepLink.self) { deepDestination($0) }
         }
     }
 
-    private func taskLink(_ title: String, subtitle: String, symbol: String, key: String) -> some View {
-        NavigationLink(value: key) {
-            WorkplaceActionLabel(title: title, subtitle: subtitle, symbol: symbol, emphasized: key == "packing")
+    @ViewBuilder private var menuStatus: some View {
+        if let message = viewModel.errorMessage { LoadFailureView(message: message) { Task { await reload() } } }
+        else if viewModel.isLoading && viewModel.items.isEmpty { ProgressView("Loading your apps…") }
+    }
+
+    private func taskLink(_ entry: WorkspaceDirectory.Entry) -> some View {
+        NavigationLink(value: entry.id) {
+            WorkplaceActionLabel(title: entry.title, subtitle: entry.subtitle, symbol: entry.symbol,
+                                 emphasized: entry.id == "packing", tint: entry.tint)
         }
     }
+
     @ViewBuilder private func destination(_ key: String) -> some View {
         switch key {
         case "unfulfilled": UnfulfilledOrdersView()
+        case "productionAttention":
+            if authStore.user?.isAdmin == true { AdminWorkOverview(initialAttentionOnly: true) }
+            else { ManufacturingView(workOrdersFirst: true, initialAttentionOnly: true) }
         case "inventory": InventoryView()
         case "packing": PackingView()
         case "receipts": InventoryView(scope: .receipts)
@@ -259,9 +295,20 @@ struct HomeView: View {
         default: EmptyView()
         }
     }
-    private func matches(_ value: String) -> Bool { search.isEmpty || value.localizedCaseInsensitiveContains(search) }
     private func reload() async {
         if let client = apiProvider.client { await viewModel.load(apiClient: client) }
+    }
+}
+
+extension WorkspaceDirectory.Entry {
+    var tint: Color {
+        switch id {
+        case "todo", "internal": return WorkplaceTheme.plum
+        case "receipts", "unfulfilled", "deliveries": return WorkplaceTheme.information
+        case "stock", "sales", "manufacturing": return WorkplaceTheme.attention
+        case "settings", "history": return .secondary
+        default: return WorkplaceTheme.accent
+        }
     }
 }
 

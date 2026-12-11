@@ -5,6 +5,7 @@ final class PackingViewModel: ObservableObject {
     @Published private(set) var detail: PackingDetail?
     @Published private(set) var capabilities: PackingCapabilities?
     @Published private(set) var isBusy = false
+    @Published private(set) var savingLineId: Int?
     @Published private(set) var requiresRefresh = false
     @Published var errorMessage: String?
 
@@ -21,7 +22,8 @@ final class PackingViewModel: ObservableObject {
 
     var canUsePacking: Bool { capabilities?.enabled == true && capabilities?.canPack == true }
     var canWritePacking: Bool { canUsePacking && capabilities?.businessEnabled == true }
-    var canEdit: Bool { canWritePacking && detail?.canEdit == true && !isBusy && !requiresRefresh }
+    var hasEditableChecklist: Bool { canWritePacking && detail?.canEdit == true && !requiresRefresh }
+    var canEdit: Bool { hasEditableChecklist && !isBusy }
     var canFinish: Bool { canWritePacking && detail?.canFinish == true && !isBusy && !requiresRefresh }
 
     func prepare(client: APIClient?, online: Bool, userId: Int, companyId: Int?, shipmentId: Int? = nil) async {
@@ -82,14 +84,16 @@ final class PackingViewModel: ObservableObject {
         catch { requiresRefresh = true; errorMessage = "Couldn’t confirm the current status. " + APIClient.failureMessage(error) }
     }
 
-    func setQuantity(lineId: Int, quantity: Double, client: APIClient?, online: Bool) async {
+    @discardableResult
+    func setQuantity(lineId: Int, quantity: Double, client: APIClient?, online: Bool) async -> Bool {
         guard canEdit, let detail, let item = detail.items.first(where: { $0.lineId == lineId }),
-              quantity.isFinite, quantity.rounded() == quantity, quantity >= 0, quantity <= item.requiredQuantity else { return }
-        guard online, let client else { errorMessage = "Connect before confirming picked items."; return }
+              quantity.isFinite, quantity.rounded() == quantity, quantity >= 0, quantity <= item.requiredQuantity else { return false }
+        guard online, let client else { errorMessage = "Connect before confirming picked items."; return false }
         isBusy = true
+        savingLineId = lineId
         errorMessage = nil
         cancelFinish()
-        defer { isBusy = false }
+        defer { savingLineId = nil; isBusy = false }
         do {
             let request = PackingQuantityRequest(quantity: quantity, version: detail.version, eventId: UUID().uuidString, deviceId: deviceId)
             let response: PackingDetail = try await client.send(
@@ -98,9 +102,12 @@ final class PackingViewModel: ObservableObject {
             )
             guard response.shipmentId == detail.shipmentId else { throw APIError.invalidResponse }
             self.detail = response
+            // The row and its feedback must reflect the quantity the server actually recorded.
+            return !response.needsReview && response.items.first(where: { $0.lineId == lineId })?.confirmedQuantity == quantity
         } catch {
             requiresRefresh = true
             errorMessage = "Couldn’t confirm this item. Refresh before picking more. " + operationMessage(error)
+            return false
         }
     }
 

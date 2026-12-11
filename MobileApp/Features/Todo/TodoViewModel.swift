@@ -25,9 +25,17 @@ final class TodoListViewModel: ObservableObject {
     private var loadGeneration = 0
 
     func sections(matching search: String) -> [TodoSection] {
-        let visible = search.isEmpty ? items : items.filter { $0.name.localizedCaseInsensitiveContains(search) }
-        if filter == .done { return visible.isEmpty ? [] : [TodoSection(id: "done", title: "Completed", items: visible)] }
-        return TodoSection.group(visible, stages: stages)
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Keep the saved item for Undo, but only show it in the matching list.
+        let visible = items.filter {
+            $0.closed == (filter == .done) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
+        }
+        if filter == .open { return TodoSection.group(visible, stages: stages) }
+        // Odoo also returns canceled tasks for status=done.
+        return [
+            TodoSection(id: "done", title: "Completed", items: visible.filter(\.done)),
+            TodoSection(id: "canceled", title: "Canceled", items: visible.filter { !$0.done })
+        ].filter { !$0.items.isEmpty }
     }
 
     func load(client: APIClient) async {
@@ -41,14 +49,14 @@ final class TodoListViewModel: ObservableObject {
                 path: TodoAPI.tasks, method: "GET",
                 queryItems: [URLQueryItem(name: "status", value: requested.rawValue)]))
             // A filter switch while this request was in flight makes the result stale.
-            guard generation == loadGeneration else { return }
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             items = response.items
             stages = response.stages
             truncated = response.truncated
             errorMessage = nil
             hasLoaded = true
         } catch {
-            guard generation == loadGeneration else { return }
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             if case APIError.httpStatus(404) = error {
                 errorMessage = "To-do isn’t enabled on this Odoo server yet. Ask your administrator to install Mobile API To-Do."
             } else {
@@ -59,18 +67,33 @@ final class TodoListViewModel: ObservableObject {
 
     func setFilter(_ value: TodoFilter, client: APIClient?) async {
         guard value != filter else { return }
+        loadGeneration += 1
         filter = value
         items = []
         hasLoaded = false
-        if let client { await load(client: client) }
+        truncated = false
+        errorMessage = nil
+        actionMessage = nil
+        isLoading = false
+        guard let client else {
+            errorMessage = "Reconnect to load your to-dos."
+            return
+        }
+        await load(client: client)
     }
 
-    func toggleDone(_ item: TodoItem, client: APIClient) async {
-        let target = !item.done
-        await mutate(item.id, client: client, patch: TodoPatch(done: target), failure: target ? "Couldn’t complete this to-do." : "Couldn’t reopen this to-do.") {
-            $0.done = target
-            $0.closed = target
+    /// Keep a pending to-do in place until the server confirms its new state.
+    @discardableResult
+    func toggleDone(_ item: TodoItem, client: APIClient) async -> TodoItem? {
+        guard items.contains(where: { $0.id == item.id && $0.closed == item.closed }) else { return nil }
+        let target = !item.closed
+        guard let saved = await mutate(item.id, client: client, patch: TodoPatch(done: target),
+                                       failure: "Refresh to check whether this to-do changed.") else { return nil }
+        guard saved.closed == target, saved.done == target else {
+            actionMessage = "Odoo returned a different status. Refresh to check this to-do."
+            return nil
         }
+        return saved
     }
 
     func toggleStar(_ item: TodoItem, client: APIClient) async {
@@ -87,21 +110,24 @@ final class TodoListViewModel: ObservableObject {
     }
 
     func delete(_ item: TodoItem, client: APIClient) async {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard items.contains(where: { $0.id == item.id }), busyIds.insert(item.id).inserted else { return }
+        defer { busyIds.remove(item.id) }
         actionMessage = nil
-        let removed = items.remove(at: index)
         do {
             try await client.sendNoResponse(Endpoint(path: TodoAPI.task(item.id), method: "DELETE"))
+            remove(id: item.id)
         } catch {
-            items.insert(removed, at: min(index, items.count))
-            actionMessage = Self.message(for: error, fallback: "Couldn’t delete “\(item.name)”.")
+            actionMessage = Self.message(for: error, fallback: "Refresh to check whether this to-do was deleted.")
         }
     }
 
     func create(_ request: TodoCreateRequest, client: APIClient) async throws -> TodoItem {
         let detail: TodoDetail = try await client.send(Endpoint(
             path: TodoAPI.tasks, method: "POST", body: try DateCoding.encoder.encode(request)))
-        if filter == .open { items.insert(detail.item, at: 0) }
+        if filter == .done { await setFilter(.open, client: client) }
+        if filter == .open && !items.contains(where: { $0.id == detail.item.id }) {
+            items.insert(detail.item, at: 0)
+        }
         return detail.item
     }
 
@@ -115,8 +141,10 @@ final class TodoListViewModel: ObservableObject {
 
     func isBusy(_ id: Int) -> Bool { busyIds.contains(id) }
 
-    private func mutate(_ id: Int, client: APIClient, patch: TodoPatch, failure: String, change: (inout TodoItem) -> Void) async {
-        guard let index = items.firstIndex(where: { $0.id == id }), !busyIds.contains(id) else { return }
+    @discardableResult
+    private func mutate(_ id: Int, client: APIClient, patch: TodoPatch, failure: String,
+                        change: (inout TodoItem) -> Void = { _ in }) async -> TodoItem? {
+        guard let index = items.firstIndex(where: { $0.id == id }), !busyIds.contains(id) else { return nil }
         actionMessage = nil
         let original = items[index]
         change(&items[index])
@@ -124,10 +152,13 @@ final class TodoListViewModel: ObservableObject {
         defer { busyIds.remove(id) }
         do {
             let detail = try await TodoAPI.patch(id, patch, client: client)
+            guard detail.item.id == id else { throw APIError.invalidResponse }
             apply(detail.item)
+            return detail.item
         } catch {
             if let current = items.firstIndex(where: { $0.id == id }) { items[current] = original }
             actionMessage = Self.message(for: error, fallback: failure)
+            return nil
         }
     }
 

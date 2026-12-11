@@ -20,9 +20,12 @@ final class StatusRenderingTests: XCTestCase {
         }
         for style in [UIUserInterfaceStyle.light, .dark] {
             for accessibility in [UIAccessibilityContrast.normal, .high] {
-                let traits = UITraitCollection(traitsFrom: [UITraitCollection(userInterfaceStyle: style), UITraitCollection(accessibilityContrast: accessibility)])
+                let traits = UITraitCollection {
+                    $0.userInterfaceStyle = style
+                    $0.accessibilityContrast = accessibility
+                }
                 let background = channels(.secondarySystemGroupedBackground, traits)
-                for color in [WorkplaceTheme.accent, WorkplaceTheme.success, WorkplaceTheme.attention, WorkplaceTheme.danger, WorkplaceTheme.information] {
+                for color in [WorkplaceTheme.accent, WorkplaceTheme.success, WorkplaceTheme.attention, WorkplaceTheme.danger, WorkplaceTheme.information, WorkplaceTheme.plum] {
                     let foreground = channels(UIColor(color), traits)
                     let opacity = accessibility == .high ? 0.22 : 0.11
                     let pill = zip(foreground, background).map { $0 * opacity + $1 * (1 - opacity) }

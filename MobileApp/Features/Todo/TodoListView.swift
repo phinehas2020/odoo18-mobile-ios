@@ -3,10 +3,12 @@ import SwiftUI
 /// Native replacement for Odoo's web To-Do app: personal tasks grouped by personal stage.
 struct TodoListView: View {
     @EnvironmentObject private var apiProvider: APIClientProvider
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = TodoListViewModel()
     @State private var search = ""
     @State private var composing = false
     @State private var pendingDelete: TodoItem?
+    @State private var confirmation: TodoItem?
 
     var body: some View {
         let sections = model.sections(matching: search)
@@ -16,15 +18,10 @@ struct TodoListView: View {
                     Task { await model.setFilter(option, client: apiProvider.client) }
                 })) {
                     ForEach(TodoFilter.allCases) { Text($0.title).tag($0) }
-                }.pickerStyle(.segmented)
+                }.pickerStyle(.segmented).disabled(!model.busyIds.isEmpty)
 
             }.listRowBackground(Color.clear).listRowSeparator(.hidden).listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
 
-            if let message = model.actionMessage {
-                Section {
-                    WorkplaceNotice(title: "Change not saved", message: message, symbol: "exclamationmark.triangle", tint: WorkplaceTheme.danger)
-                }
-            }
             status(isEmpty: sections.isEmpty)
             ForEach(sections) { section in
                 Section {
@@ -35,7 +32,7 @@ struct TodoListView: View {
             }
             if model.truncated {
                 Section {
-                    Text("Showing your first 200 to-dos. Search to find older ones.")
+                    Text("Only part of your list is loaded. Search checks the titles in this list.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -43,18 +40,31 @@ struct TodoListView: View {
         .listStyle(.plain)
         .workplaceScreen()
         .navigationTitle("To-do")
-        .searchable(text: $search, prompt: "Search to-dos")
+        .searchable(text: $search, prompt: "Search to-do titles")
         .refreshable { await reload() }
+        .safeAreaInset(edge: .bottom, spacing: 0) { feedback }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: confirmation?.id)
+        .onChange(of: model.filter) { confirmation = nil }
+        .onChange(of: model.actionMessage) { _, message in
+            if let message {
+                confirmation = nil
+                UIAccessibility.post(notification: .announcement, argument: message)
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { composing = true } label: { Label("New to-do", systemImage: "plus") }
-                    .disabled(apiProvider.client == nil)
+                    .disabled(apiProvider.client == nil || model.isLoading || !model.busyIds.isEmpty)
             }
         }
         .sheet(isPresented: $composing) {
             TodoComposeSheet(stages: model.stages) { request in
                 guard let client = apiProvider.client else { throw APIError.invalidResponse }
                 _ = try await model.create(request, client: client)
+                search = ""
+                confirmation = nil
+                Haptics.play(.success)
+                UIAccessibility.post(notification: .announcement, argument: "To-do added")
             }
         }
         .confirmationDialog("Delete this to-do?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -77,11 +87,11 @@ struct TodoListView: View {
             TodoDetailView(taskId: item.id, initial: item, stages: model.stages,
                            onChange: { model.apply($0) }, onDelete: { model.remove(id: $0) })
         } label: {
-            TodoRow(item: item, busy: model.isBusy(item.id)) { act { await model.toggleDone(item, client: $0) } }
+            TodoRow(item: item, busy: model.isBusy(item.id)) { toggleDone(item) }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button { act { await model.toggleDone(item, client: $0) } } label: {
-                Label(item.done ? "Reopen" : "Done", systemImage: item.done ? "arrow.uturn.backward" : "checkmark")
+            Button { toggleDone(item) } label: {
+                Label(item.closed ? "Reopen" : "Done", systemImage: item.closed ? "arrow.uturn.backward" : "checkmark")
             }.tint(WorkplaceTheme.buttonFill)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -91,8 +101,8 @@ struct TodoListView: View {
             }.tint(WorkplaceTheme.attention)
         }
         .contextMenu {
-            Button { act { await model.toggleDone(item, client: $0) } } label: {
-                Label(item.done ? "Mark not done" : "Mark done", systemImage: item.done ? "circle" : "checkmark.circle")
+            Button { toggleDone(item) } label: {
+                Label(item.closed ? "Reopen" : "Mark done", systemImage: item.closed ? "circle" : "checkmark.circle")
             }
             Button { act { await model.toggleStar(item, client: $0) } } label: {
                 Label(item.starred ? "Remove star" : "Star", systemImage: item.starred ? "star.slash" : "star")
@@ -109,27 +119,92 @@ struct TodoListView: View {
             Divider()
             Button(role: .destructive) { pendingDelete = item } label: { Label("Delete", systemImage: "trash") }
         }
+        .disabled(model.isBusy(item.id) || model.isLoading)
     }
 
     @ViewBuilder private func status(isEmpty: Bool) -> some View {
-        if let message = model.errorMessage, model.items.isEmpty {
+        if let message = model.errorMessage {
             Section { LoadFailureView(message: message) { Task { await reload() } } }
         } else if !model.hasLoaded {
             Section { ProgressView("Loading your to-dos…").frame(maxWidth: .infinity, minHeight: 80) }
-        } else if isEmpty && !search.isEmpty {
-            ContentUnavailableView.search(text: search)
+        } else if isEmpty && !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ContentUnavailableView {
+                Label("No matching to-dos", systemImage: "magnifyingglass")
+            } description: {
+                Text("Try another title or switch lists.")
+            } actions: {
+                Button("Clear search") { search = "" }.workplaceSecondaryControl()
+            }
+        } else if isEmpty && model.truncated {
+            Button("Refresh list") { Task { await reload() } }.workplaceSecondaryControl()
         } else if isEmpty {
             Section {
                 if model.filter == .open {
                     ContentUnavailableView {
-                        Label("All caught up", systemImage: "checkmark.circle")
+                        Label("All caught up", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(WorkplaceTheme.success)
                     } description: {
-                        Text("Add a to-do with the + button. It syncs to Odoo To-do.")
+                        Text("You’ve cleared your list.")
+                    } actions: {
+                        Button { composing = true } label: { Label("New to-do", systemImage: "plus") }
+                            .workplaceProminentControl()
+                            .disabled(apiProvider.client == nil || model.isLoading)
                     }
                 } else {
-                    ContentUnavailableView("Nothing completed yet", systemImage: "checklist", description: Text("Finished to-dos appear here."))
+                    ContentUnavailableView {
+                        Label("Nothing completed yet", systemImage: "checklist")
+                    } description: {
+                        Text("Finished to-dos appear here.")
+                    } actions: {
+                        Button("View to-dos") {
+                            Task { await model.setFilter(.open, client: apiProvider.client) }
+                        }.workplaceSecondaryControl()
+                    }
                 }
             }.listRowBackground(Color.clear)
+        }
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if let message = model.actionMessage {
+            VStack(alignment: .leading, spacing: 0) {
+                WorkplaceNotice(title: "Change not confirmed", message: message, symbol: "exclamationmark.triangle", tint: WorkplaceTheme.danger)
+                Button("Refresh list") { Task { await reload() } }.frame(minHeight: 44)
+                    .disabled(model.isLoading || !model.busyIds.isEmpty)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .background(.bar)
+        } else if let item = confirmation {
+            HStack(spacing: 12) {
+                Image(systemName: item.done ? "checkmark.circle.fill" : "arrow.uturn.backward.circle.fill")
+                    .font(.title2).foregroundStyle(WorkplaceTheme.success).accessibilityHidden(true)
+                Text(item.done ? "Completed “\(item.name)”" : "Reopened “\(item.name)”")
+                    .font(.subheadline.weight(.medium)).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if item.done {
+                    Button("Undo") { toggleDone(item) }
+                        .fontWeight(.semibold).frame(minHeight: 44)
+                        .accessibilityLabel("Reopen “\(item.name)”")
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 8)
+            .background(.bar)
+            .task(id: item.id) {
+                try? await Task.sleep(for: .seconds(UIAccessibility.isVoiceOverRunning ? 15 : 6))
+                if !Task.isCancelled { confirmation = nil }
+            }
+        }
+    }
+
+    private func toggleDone(_ item: TodoItem) {
+        guard let client = apiProvider.client, !model.isLoading else { return }
+        confirmation = nil
+        Task {
+            guard let saved = await model.toggleDone(item, client: client) else { return }
+            confirmation = saved
+            Haptics.play(saved.done ? .success : .selection)
+            UIAccessibility.post(notification: .announcement, argument: saved.done ? "Completed \(saved.name)" : "Reopened \(saved.name)")
         }
     }
 
@@ -139,7 +214,9 @@ struct TodoListView: View {
     }
 
     private func reload() async {
-        guard let client = apiProvider.client else { return }
+        guard let client = apiProvider.client, model.busyIds.isEmpty else { return }
+        confirmation = nil
+        model.actionMessage = nil
         await model.load(client: client)
     }
 }
@@ -149,20 +226,27 @@ struct TodoRow: View {
     var busy = false
     let toggle: () -> Void
     @ScaledMetric(relativeTo: .title2) private var checkSize: CGFloat = 26
+    @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Button(action: toggle) {
-                Image(systemName: item.done ? "checkmark.circle.fill" : (item.closed ? "xmark.circle" : "circle"))
-                    .font(.system(size: checkSize, weight: .regular))
-                    .foregroundStyle(item.done ? WorkplaceTheme.success : Color.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                Group {
+                    if busy {
+                        ProgressView()
+                    } else {
+                        Image(systemName: item.done ? "checkmark.circle.fill" : (item.closed ? "xmark.circle" : "circle"))
+                            .font(.system(size: checkSize, weight: .regular))
+                            .foregroundStyle(item.done ? WorkplaceTheme.success : Color.secondary)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(busy)
             .padding(.leading, -8)
-            .accessibilityLabel(item.done ? "Mark “\(item.name)” not done" : "Mark “\(item.name)” done")
+            .accessibilityLabel(busy ? "Saving “\(item.name)”" : (item.closed ? "Reopen “\(item.name)”" : "Mark “\(item.name)” done"))
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name)
@@ -173,7 +257,10 @@ struct TodoRow: View {
                 let meta = TodoFormat.metadata(item)
                 if !meta.isEmpty {
                     // Plain icon+text pairs: List gives Labels a wide icon column.
-                    HStack(spacing: 12) {
+                    let layout = textSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                        : AnyLayout(HStackLayout(spacing: 12))
+                    layout {
                         ForEach(Array(meta.enumerated()), id: \.offset) { _, part in
                             HStack(spacing: 3) {
                                 Image(systemName: part.symbol).imageScale(.small).accessibilityHidden(true)
@@ -185,7 +272,7 @@ struct TodoRow: View {
                         }
                     }
                     .font(.caption)
-                    .lineLimit(1)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 1)
                 }
             }
             .padding(.top, 11)
@@ -210,7 +297,7 @@ enum TodoFormat {
         var parts: [Part] = []
         if let date = item.dateDeadline {
             let text = deadline(date)
-            parts.append(Part(text: text, symbol: "calendar", urgent: item.isOverdue,
+            parts.append(Part(text: text, symbol: item.isOverdue ? "calendar.badge.exclamationmark" : "calendar", urgent: item.isOverdue,
                               accessibilityLabel: item.isOverdue ? "Overdue, due \(text)" : "Due \(text)"))
         }
         if !item.tags.isEmpty {
@@ -284,7 +371,7 @@ struct TodoComposeSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { if hasDraft { confirmDiscard = true } else { dismiss() } }
+                    Button("Cancel") { if hasDraft { confirmDiscard = true } else { dismiss() } }.disabled(saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if saving { ProgressView() } else {

@@ -62,7 +62,7 @@ struct ProductionPulse {
     init(overview: AdminWorkSnapshot) {
         total = overview.totalOrders
         running = overview.orders.filter { $0.status == "running" }.count
-        attention = overview.orders.filter { $0.overdue || ["blocked", "paused", "to_close"].contains($0.status) }.count
+        attention = overview.orders.filter(\.needsAttention).count
         limited = overview.truncated
         rows = overview.orders.prefix(3).map {
             ProductionPulseRow(id: $0.id, title: $0.product, reference: $0.name,
@@ -74,13 +74,13 @@ struct ProductionPulse {
     init(orders: [ManufacturingOrder]) {
         total = orders.count
         running = orders.filter { $0.state == "progress" }.count
-        attention = orders.filter { $0.attentionReason != nil || $0.state == "to_close" }.count
+        attention = orders.filter(\.needsAttention).count
         limited = orders.count >= 200
         rows = orders.prefix(3).map {
             ProductionPulseRow(id: $0.id, title: $0.productName ?? $0.name, reference: $0.name,
                                detail: $0.assignedUserName,
                                status: $0.state == "progress" ? "running" : $0.state,
-                               overdue: $0.attentionReason == "overdue")
+                               overdue: ["overdue", "planned_overdue"].contains($0.attentionReason ?? ""))
         }
     }
 }
@@ -99,6 +99,7 @@ struct ProductionPulseRow: Identifiable {
         case "to_close": return "Ready to close"
         case "ready": return "Ready"
         case "draft": return "Draft"
+        case "confirmed": return "Confirmed"
         default: return "Waiting"
         }
     }

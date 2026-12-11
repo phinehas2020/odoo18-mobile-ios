@@ -19,6 +19,75 @@ final class OrderDetailTests: XCTestCase {
     }
     override func tearDown() { MockURLProtocol.requestHandler = nil; super.tearDown() }
 
+    func testQueueFiltersFollowServerStatusesAndSearchWithinSelectedGroup() throws {
+        let data = Data(##"""
+        {"generated_at":"2026-12-03T16:00:00Z","total":60,"ready":23,"needs_review":4,"pickup":8,"due_today":14,"overdue":6,"orders":[
+          {"id":1,"order_name":"#101","total_items":2,"state":"ready_to_ship","deadline_status":"overdue"},
+          {"id":2,"order_name":"#102","total_items":1,"state":"manual_required","deadline_status":"due_soon"},
+          {"id":3,"customer_name":"Maple Farm","total_items":3,"state":"error","deadline_status":"due_today"},
+          {"id":4,"customer_name":"Maple Mill","total_items":1,"state":"pickup_pending","deadline_status":"pickup"},
+          {"id":5,"total_items":1,"state":"processing","deadline_status":"scheduled"}
+        ]}
+        """##.utf8)
+        let queue = try DateCoding.decoder.decode(FulfillmentPulse.self, from: data)
+        XCTAssertEqual(FulfillmentFilter.all.count(in: queue), 60)
+        XCTAssertEqual(FulfillmentFilter.dueToday.count(in: queue), 14)
+        XCTAssertEqual(FulfillmentFilter.overdue.matching(queue.orders).map(\.id), [1])
+        XCTAssertEqual(FulfillmentFilter.dueToday.matching(queue.orders).map(\.id), [2, 3])
+        XCTAssertEqual(FulfillmentFilter.ready.matching(queue.orders).map(\.id), [1])
+        XCTAssertEqual(FulfillmentFilter.pickup.matching(queue.orders).map(\.id), [4])
+        XCTAssertEqual(FulfillmentFilter.review.matching(queue.orders).map(\.id), [2, 3])
+        XCTAssertEqual(FulfillmentFilter.review.matching(queue.orders, search: "  MAPLE ").map(\.id), [3])
+        XCTAssertEqual(FulfillmentFilter.dueToday.matching(queue.orders, search: "#102").map(\.id), [2])
+        let old = try DateCoding.decoder.decode(FulfillmentPulse.self, from: HomePulseTests.fulfillment)
+        XCTAssertNil(FulfillmentFilter.dueToday.count(in: old))
+        XCTAssertNil(FulfillmentFilter.overdue.count(in: old))
+        XCTAssertEqual(FulfillmentFilter.ready.count(in: old), 12)
+    }
+
+    @MainActor func testFilteredQueueLimitsLookaheadAndFindsLaterOrders() async {
+        let model = UnfulfilledOrdersModel()
+        var offsets: [Int] = []
+        MockURLProtocol.requestHandler = { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "GET")
+            let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "offset" }?.value
+            let offset = try XCTUnwrap(value.flatMap(Int.init))
+            offsets.append(offset)
+            let state = offset == 3 ? "manual_required" : "processing"
+            let page = #"{"generated_at":"2026-12-03T16:00:00Z","total":7,"ready":0,"needs_review":1,"pickup":0,"orders":[{"id":\#(offset + 1),"total_items":1,"state":"\#(state)"}]}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(page.utf8))
+        }
+        await model.load(client: client(), filter: .review)
+        XCTAssertEqual(offsets, [0, 1, 2])
+        XCTAssertTrue(model.hasMore)
+        await model.load(client: client(), nextPage: true, filter: .review)
+        XCTAssertEqual(offsets, [0, 1, 2, 3])
+        XCTAssertEqual(FulfillmentFilter.review.matching(model.snapshot?.orders ?? []).map(\.id), [4])
+    }
+
+    @MainActor func testQueueNextPageFailureCanRetryAndEmptyPageStopsPaging() async {
+        let model = UnfulfilledOrdersModel()
+        stub(HomePulseTests.fulfillment)
+        await model.load(client: client())
+        stub(Data(), status: 503)
+        await model.load(client: client(), nextPage: true, filter: .review)
+        XCTAssertTrue(model.nextPageFailed)
+        XCTAssertEqual(model.nextOffset, 1)
+        XCTAssertEqual(model.snapshot?.orders.count, 1)
+        stub(Data(#"{"generated_at":"2026-12-03T16:00:00Z","total":18,"ready":12,"needs_review":2,"pickup":4,"orders":[]}"#.utf8))
+        await model.load(client: client(), nextPage: true, filter: .review)
+        XCTAssertNil(model.error)
+        XCTAssertFalse(model.nextPageFailed)
+        XCTAssertFalse(model.hasMore)
+        XCTAssertEqual(model.snapshot?.orders.count, 1)
+        MockURLProtocol.requestHandler = { _ in XCTFail("A stalled page needs an explicit refresh"); throw URLError(.badURL) }
+        await model.load(client: client(), nextPage: true)
+        stub(HomePulseTests.fulfillment)
+        await model.load(client: client())
+        XCTAssertTrue(model.hasMore)
+    }
+
     func testDetailDecodesListFieldsLinesAndShipments() throws {
         let value = try DateCoding.decoder.decode(OrderDetail.self, from: Self.detail)
         XCTAssertEqual(value.order.orderName, "#49210")
@@ -116,6 +185,9 @@ final class OrderDetailTests: XCTestCase {
         let view = NavigationStack { UnfulfilledOrdersView() }
             .environmentObject(APIClientProvider(client: client())).environmentObject(NetworkMonitor())
         try await capture(view, name: "queue-native")
+        let filtered = NavigationStack { UnfulfilledOrdersView(initialFilter: .review) }
+            .environmentObject(APIClientProvider(client: client())).environmentObject(NetworkMonitor())
+        try await capture(filtered, name: "queue-review")
         try await capture(view.environment(\.colorScheme, .dark), name: "queue-native-dark")
         try await capture(view.environment(\.dynamicTypeSize, .accessibility3), name: "queue-native-large")
     }

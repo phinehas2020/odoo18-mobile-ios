@@ -3,6 +3,42 @@ import XCTest
 
 final class MenuTests: XCTestCase {
     @MainActor
+    func testSignInRequiresBothFieldsAndExplainsRecovery() {
+        let model = LoginViewModel()
+        XCTAssertFalse(model.canSubmit)
+        model.login = "  "
+        model.password = "example"
+        XCTAssertFalse(model.canSubmit)
+        model.login = "sample"
+        XCTAssertTrue(model.canSubmit)
+        model.isLoading = true
+        XCTAssertFalse(model.canSubmit)
+        XCTAssertTrue(LoginViewModel.signInMessage(APIError.httpStatus(401)).contains("password"))
+        XCTAssertTrue(LoginViewModel.signInMessage(APIError.httpStatus(429)).contains("Wait"))
+        XCTAssertTrue(LoginViewModel.signInMessage(URLError(.notConnectedToInternet)).contains("offline"))
+    }
+
+    func testWorkspaceOnlyOffersAvailableActions() throws {
+        let data = Data(#"{"items":[{"key":"inventory","label":"Inventory","enabled":false},{"key":"packing","label":"Packing","web_url":"/packing"},{"key":"todo","label":"My tasks","web_url":"/todo"},{"key":"sales","label":"Sales","native":true}]}"#.utf8)
+        let menu = WorkspaceDirectory(items: try JSONDecoder().decode(MenuResponse.self, from: data).items)
+        XCTAssertTrue(menu.warehouse.isEmpty)
+        XCTAssertFalse(menu.hasPacking)
+        XCTAssertEqual(menu.shortcuts.map(\.id), ["todo", "sales", "more"])
+        XCTAssertEqual(menu.web.map(\.key), ["packing"])
+        XCTAssertEqual(menu.apps.filter { $0.matches("tasks") }.map(\.id), ["todo"])
+        XCTAssertEqual(WorkspaceDirectory(items: []).shortcuts.map(\.id), ["more"])
+    }
+
+    func testWarehouseSearchAndShortcutsUseTheSameTasks() throws {
+        let menu = WorkspaceDirectory(items: try JSONDecoder().decode(MenuResponse.self, from: HomePulseTests.menu).items)
+        XCTAssertEqual(menu.shortcuts.map(\.id), ["packing", "receipts", "todo", "more"])
+        XCTAssertEqual(menu.warehouse.filter { $0.matches("RECEIVE") }.map(\.id), ["receipts"])
+        XCTAssertEqual(menu.warehouse.filter { $0.matches("barcode") }.map(\.id), ["packing", "stock"])
+        XCTAssertEqual(menu.warehouse.filter { $0.matches("label") }.map(\.id), ["packing"])
+        XCTAssertTrue(menu.warehouse.contains { $0.id == "stock" && $0.matches("inventory") })
+    }
+
+    @MainActor
     func testSavedConnectionIsReadyBeforeFirstScreenLoads() {
         let name = "startup-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!

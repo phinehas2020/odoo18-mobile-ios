@@ -1,39 +1,52 @@
 import SwiftUI
 
 struct ManufacturingView: View {
-    var workOrdersFirst = false
+    let workOrdersFirst: Bool
     @EnvironmentObject private var apiProvider: APIClientProvider
     @StateObject private var model = ManufacturingViewModel()
-    @State private var search = ""
-    @State private var dueOnly = false
-    @State private var stateFilter = "all"
+    @State private var filters: ManufacturingFilters
     @State private var showCreate = false
     @Environment(\.dynamicTypeSize) private var textSize
 
-    private var filtered: [ManufacturingOrder] {
-        model.orders.filter { (stateFilter == "all" || $0.state == stateFilter) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || ($0.productName ?? "").localizedCaseInsensitiveContains(search)) }
+    init(workOrdersFirst: Bool = false, initialAttentionOnly: Bool = false) {
+        self.workOrdersFirst = workOrdersFirst
+        _filters = State(initialValue: ManufacturingFilters(status: initialAttentionOnly ? .attention : .all))
     }
 
     var body: some View {
+        // Never put a new date range above results from the previous request.
+        let current = model.loadedDueOnly == filters.dueOnly
+        let orders = current ? model.orders : []
+        let filtered = filters.matching(orders)
         List {
-            if model.isLoading { ProgressView("Loading orders…").frame(maxWidth: .infinity).padding(.vertical, 12) }
-            if let error = model.errorMessage {
-                LoadFailureView(message: error) { Task { await reload() } }
-            } else if !model.isLoading && filtered.isEmpty {
-                ContentUnavailableView("No matching orders", systemImage: "gearshape.2", description: Text("Try another search or change your filters. Open an order to see its operations, materials, and quality checks."))
-            }
             Section {
-                Text("\(model.orders.count) open orders · \(model.orders.filter { $0.state == "progress" }.count) in progress")
-                    .font(.caption).foregroundStyle(.secondary)
-                Picker("Status", selection: $stateFilter) {
-                    Text("All").tag("all")
-                    ForEach(Array(Set(model.orders.map(\.state))).sorted(), id: \.self) { state in
-                        Text(warehouseStateLabel(state)).tag(state)
+                Toggle("Due or planned by today", isOn: $filters.dueOnly)
+                    .disabled(model.isLoading)
+                    .accessibilityHint("Show orders due or scheduled to start today or earlier.")
+                Picker("Status", selection: $filters.status) {
+                    Text("All statuses").tag(ManufacturingFilters.Status.all)
+                    Text("Needs attention").tag(ManufacturingFilters.Status.attention)
+                    ForEach(filters.statuses(in: orders), id: \.self) { state in
+                        Text(warehouseStateLabel(state)).tag(ManufacturingFilters.Status.state(state))
                     }
                 }
+                .pickerStyle(.menu)
+                .disabled(orders.isEmpty && filters.status == .all)
+                if !orders.isEmpty || filters.isActive {
+                    resultSummary(filtered, total: orders.count)
+                }
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
 
-            }.listRowBackground(Color.clear).listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 6, trailing: 0))
+            if let error = model.errorMessage {
+                LoadFailureView(message: error) { Task { await reload() } }
+            } else if !current || (model.isLoading && orders.isEmpty) {
+                ProgressView("Loading orders…").frame(maxWidth: .infinity).padding(.vertical, 12)
+            } else if filtered.isEmpty {
+                emptyState(hasOrders: !orders.isEmpty)
+            }
             Section {
                 ForEach(filtered) { order in
                     NavigationLink {
@@ -57,17 +70,16 @@ struct ManufacturingView: View {
                                     Text(assignee).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
+                            scheduleLabel(order)
                         }.padding(.vertical, 8)
                     }
                     .listRowBackground(WorkplaceTheme.surface)
                     .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                     .accessibilityHint("Open operations, materials, and quality checks for \(order.name)")
                 }
-            } header: {
-                if dueOnly { Text("Due today & overdue").font(.caption).textCase(nil) }
             }
-            if model.orders.count == 200 {
-                Text("Showing the first 200 open orders by scheduled date. Search covers these loaded orders.").font(.footnote).foregroundStyle(.secondary)
+            if orders.count == 200 {
+                Text("Search and status cover the first 200 orders in this date range.").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .listStyle(.plain)
@@ -76,25 +88,63 @@ struct ManufacturingView: View {
         .navigationTitle(workOrdersFirst ? "Work" : "Manufacturing")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Toggle("Due today or overdue", isOn: $dueOnly).disabled(model.isLoading)
-                    Picker("Status", selection: $stateFilter) {
-                        Text("All statuses").tag("all")
-                        ForEach(Array(Set(model.orders.map(\.state))).sorted(), id: \.self) { Text(warehouseStateLabel($0)).tag($0) }
-                    }
-                    Button("Clear filters") { dueOnly = false; stateFilter = "all" }
-                } label: { Label("Filter orders", systemImage: "line.3.horizontal.decrease") }
-                .accessibilityValue(dueOnly || stateFilter != "all" ? "Filters applied" : "All orders")
-            }
             ToolbarItem(placement: .topBarTrailing) { Button { showCreate = true } label: { Label("New production", systemImage: "plus") } }
         }
         .sheet(isPresented: $showCreate, onDismiss: { Task { await reload() } }) {
             ManufacturingCreateSheet { }
         }
-        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Order or product")
-        .task(id: dueOnly) { await reload() }
+        .searchable(text: $filters.search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Order or product")
+        .task(id: filters.dueOnly) { await reload() }
         .refreshable { await reload() }
+    }
+
+    private func resultSummary(_ matches: [ManufacturingOrder], total: Int) -> some View {
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            if total > 0 {
+                let activeCount = matches.filter { $0.state == "progress" }.count
+                let count = matches.count == total && total < 200
+                    ? "\(total) open \(total == 1 ? "order" : "orders")"
+                    : "\(matches.count) of \(total) shown"
+                Text("\(count) · \(activeCount) in progress")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if filters.isActive {
+                if !textSize.isAccessibilitySize { Spacer(minLength: 0) }
+                Button { filters = ManufacturingFilters() } label: {
+                    Text("Clear filters").frame(minHeight: 44)
+                }
+                .buttonStyle(.borderless).layoutPriority(1)
+                .accessibilityLabel("Clear search and filters")
+                .disabled(model.isLoading && filters.dueOnly)
+            }
+        }
+    }
+
+    @ViewBuilder private func emptyState(hasOrders: Bool) -> some View {
+        if hasOrders {
+            ContentUnavailableView("No matching orders", systemImage: "magnifyingglass",
+                description: Text("Try another order number, product or status."))
+        } else if filters.dueOnly {
+            ContentUnavailableView("Nothing due yet", systemImage: "calendar",
+                description: Text("No orders are due or scheduled to start by today."))
+        } else {
+            ContentUnavailableView("No open orders", systemImage: "checkmark.circle",
+                description: Text("New production orders will appear here."))
+        }
+    }
+
+    @ViewBuilder private func scheduleLabel(_ order: ManufacturingOrder) -> some View {
+        switch order.attentionReason {
+        case "overdue": WorkplaceStatusPill(text: "Overdue", symbol: "calendar.badge.exclamationmark", tint: WorkplaceTheme.danger)
+        case "due_today": WorkplaceStatusPill(text: "Due today", symbol: "calendar", tint: WorkplaceTheme.attention)
+        case "planned_overdue": WorkplaceStatusPill(text: "Past planned start", symbol: "calendar.badge.clock", tint: WorkplaceTheme.attention)
+        case "planned_today": WorkplaceStatusPill(text: "Starts today", symbol: "calendar")
+        default: EmptyView()
+        }
     }
     @ViewBuilder private func quantityLabel(_ order: ManufacturingOrder) -> some View {
         if let quantity = order.quantity {
@@ -103,7 +153,7 @@ struct ManufacturingView: View {
                 .accessibilityLabel("Quantity to produce: \(quantity.formatted()) \(order.uomName ?? "")")
         }
     }
-    private func reload() async { await model.load(client: apiProvider.client, dueOnly: dueOnly) }
+    private func reload() async { await model.load(client: apiProvider.client, dueOnly: filters.dueOnly) }
 }
 
 struct ManufacturingDetailView: View {

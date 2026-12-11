@@ -156,7 +156,7 @@ final class HomePulseTests: XCTestCase {
     @MainActor func testHomeRendering() async throws {
         stub()
         let auth = AuthStore()
-        auth.setSession(accessToken: "fixture", refreshToken: "fixture", user: UserProfile(id: 2, name: "Preview", login: "preview", email: nil, companyId: 1, allowedCompanyIds: [1], groupIds: [], isAdmin: true), companies: [])
+        auth.setSession(accessToken: "fixture", refreshToken: "fixture", user: UserProfile(id: 2, name: "Sam Rivera", login: "preview", email: nil, companyId: 1, allowedCompanyIds: [1], groupIds: [], isAdmin: true), companies: [])
         defer { auth.clear() }
         let provider = APIClientProvider(client: client())
         for (name, scheme, type, width) in [

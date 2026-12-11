@@ -43,7 +43,17 @@ struct MobileOdooApp: App {
             Group {
                 if ProcessInfo.processInfo.arguments.contains("--test-scanner") {
                     NavigationStack { ScannerTestView() }
-                } else { RootView() }
+                } else {
+                    #if DEBUG && targetEnvironment(simulator)
+                    if ProcessInfo.processInfo.environment["WORKSPACE_FIXTURES"] != nil {
+                        FixtureWorkspace()
+                    } else if ProcessInfo.processInfo.arguments.contains("--test-login") {
+                        LoginView()
+                    } else { RootView() }
+                    #else
+                    RootView()
+                    #endif
+                }
             }
                 .environmentObject(authStore)
                 .environmentObject(appState)
@@ -57,3 +67,45 @@ struct MobileOdooApp: App {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Exercise navigation without signing in, registering a device or contacting Odoo.
+/// The UI test supplies a dictionary of read-only responses keyed by endpoint path.
+private struct FixtureWorkspace: View {
+    @StateObject private var provider: APIClientProvider
+    @StateObject private var sync = SyncEngine()
+
+    init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureProtocol.self]
+        let client = APIClient(baseURL: URL(string: "https://workspace.invalid")!, authStore: AuthStore(),
+                               session: URLSession(configuration: config), errorStore: nil)
+        _provider = StateObject(wrappedValue: APIClientProvider(client: client))
+    }
+
+    var body: some View {
+        HomeView().environmentObject(provider).environmentObject(sync)
+    }
+}
+
+private final class FixtureProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, request.httpMethod == "GET",
+              let json = ProcessInfo.processInfo.environment["WORKSPACE_FIXTURES"],
+              let responses = try? JSONDecoder().decode([String: String].self, from: Data(json.utf8)),
+              let body = responses[url.path],
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+#endif

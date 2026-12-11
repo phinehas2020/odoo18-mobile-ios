@@ -143,11 +143,92 @@ final class TodoTests: XCTestCase {
             sent = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
             return self.respond(200, Self.detailFixture(done: true), for: request)
         }
-        await model.toggleDone(try XCTUnwrap(model.items.first), client: client)
+        let result = await model.toggleDone(try XCTUnwrap(model.items.first), client: client)
         XCTAssertEqual(sent as NSDictionary, ["done": true])
+        XCTAssertEqual(result?.id, 11)
         XCTAssertEqual(model.items.first?.done, true)
         XCTAssertEqual(model.items.first?.assignees.count, 2, "The list adopts the server's saved copy")
+        XCTAssertFalse(model.sections(matching: "").flatMap(\.items).contains { $0.id == 11 })
         XCTAssertNil(model.actionMessage)
+
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "PATCH")
+            return self.respond(200, Self.detailFixture(done: false), for: request)
+        }
+        let reopened = await model.toggleDone(try XCTUnwrap(result), client: client)
+        XCTAssertEqual(reopened?.done, false)
+        XCTAssertEqual(model.sections(matching: "  FLOUR ").flatMap(\.items).map(\.id), [11])
+        XCTAssertEqual(model.sections(matching: "  ").flatMap(\.items).count, 4)
+    }
+
+    @MainActor
+    func testDoneSeparatesCanceledItemsAndHidesReopenedItems() async throws {
+        let model = TodoListViewModel(), api = client()
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.url?.query, "status=done")
+            return self.respond(200, Data(#"{"items":[{"id":11,"name":"Bags","state":"1_done","done":true},{"id":12,"name":"Labels","state":"1_canceled","closed":true,"done":false}],"stages":[],"truncated":false}"#.utf8), for: request)
+        }
+        await model.setFilter(.done, client: api)
+        XCTAssertEqual(model.sections(matching: "").map(\.title), ["Completed", "Canceled"])
+        let canceled = try XCTUnwrap(model.items.last)
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "PATCH")
+            return self.respond(200, Self.detailFixture(id: 12, done: false), for: request)
+        }
+        let reopened = await model.toggleDone(canceled, client: api)
+        XCTAssertEqual(reopened?.closed, false)
+        XCTAssertEqual(model.sections(matching: "").flatMap(\.items).map(\.id), [11])
+        model.apply(TodoItem(id: 11, name: "Reopened in detail"))
+        XCTAssertTrue(model.sections(matching: "").isEmpty)
+    }
+
+    @MainActor
+    func testCreationFromDoneShowsOpenListWithoutDuplicatingSavedTask() async throws {
+        let model = TodoListViewModel(), api = client()
+        model.filter = .done
+        MockURLProtocol.requestHandler = { request in
+            if request.httpMethod == "POST" { return self.respond(200, Self.detailFixture(), for: request) }
+            XCTAssertEqual(request.url?.query, "status=open")
+            return self.respond(200, Self.listFixture, for: request)
+        }
+        let saved = try await model.create(TodoCreateRequest(name: "Order more flour bags", starred: true), client: api)
+        XCTAssertEqual(model.filter, .open)
+        XCTAssertEqual(model.sections(matching: "").flatMap(\.items).filter { $0.id == saved.id }.count, 1)
+    }
+
+    @MainActor
+    func testUnconfirmedCompletionDoesNotCelebrateOrHideTheTask() async throws {
+        let model = TodoListViewModel(), api = client()
+        let item = TodoItem(id: 11, name: "Order more flour bags")
+        model.items = [item]
+        MockURLProtocol.requestHandler = { request in self.respond(200, Self.detailFixture(done: false), for: request) }
+        let unchanged = await model.toggleDone(item, client: api)
+        XCTAssertNil(unchanged)
+        XCTAssertNotNil(model.actionMessage)
+        MockURLProtocol.requestHandler = { _ in throw URLError(.timedOut) }
+        let uncertain = await model.toggleDone(item, client: api)
+        XCTAssertNil(uncertain)
+        XCTAssertTrue(model.actionMessage?.contains("Refresh") == true)
+        XCTAssertEqual(model.sections(matching: "").flatMap(\.items).map(\.id), [11])
+    }
+
+    @MainActor
+    func testFailedRefreshRetainsRowsAndChangingFiltersClearsStaleState() async {
+        let model = TodoListViewModel(), api = client()
+        MockURLProtocol.requestHandler = { request in self.respond(200, Self.listFixture, for: request) }
+        await model.load(client: api)
+        MockURLProtocol.requestHandler = { _ in throw URLError(.timedOut) }
+        await model.load(client: api)
+        XCTAssertEqual(model.sections(matching: "").flatMap(\.items).count, 4)
+        XCTAssertNotNil(model.errorMessage)
+        model.truncated = true
+        model.actionMessage = "Old action"
+        await model.setFilter(.done, client: nil)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertFalse(model.truncated)
+        XCTAssertNil(model.actionMessage)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertFalse(model.isLoading)
     }
 
     @MainActor

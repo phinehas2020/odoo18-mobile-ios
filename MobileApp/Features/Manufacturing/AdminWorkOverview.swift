@@ -14,6 +14,7 @@ struct AdminProductionRow: Decodable, Identifiable {
     let quantity: Double
     let responsible: String?
     let overdue: Bool
+    var needsAttention: Bool { overdue || ["blocked", "paused", "to_close"].contains(status) }
     let completedSteps, totalSteps: Int
     let operations: [AdminWorkOperation]
     enum CodingKeys: String, CodingKey {
@@ -81,6 +82,10 @@ struct AdminWorkOverview: View {
     @StateObject private var model = AdminWorkOverviewModel()
     @State private var filter = "all"
     @State private var search = ""
+    init(initialAttentionOnly: Bool = false) {
+        _filter = State(initialValue: initialAttentionOnly ? "attention" : "all")
+    }
+
     private var isAdmin: Bool { authStore.user?.isAdmin == true }
     private struct RefreshKey: Hashable {
         let client: ObjectIdentifier?
@@ -118,14 +123,23 @@ struct AdminWorkOverview: View {
         let fresh = network.isOnline && scenePhase == .active && model.error == nil && model.receivedAt.map { now.timeIntervalSince($0) < 60 } == true
         let orders = model.snapshot?.orders ?? []
         let visible = orders.filter { row in
-            (filter == "all" || row.status == filter || filter == "attention" && (row.overdue || ["blocked", "paused", "to_close"].contains(row.status))) &&
+            (filter == "all" || row.status == filter || filter == "attention" && row.needsAttention) &&
             (search.isEmpty || ([row.name, row.product, row.responsible ?? ""] + row.operations.flatMap { $0.operators.map(\.name) }).contains { $0.localizedCaseInsensitiveContains(search) })
         }
         return List {
             Section {
                 if model.snapshot != nil {
-                    Text("\(orders.count) open orders · \(orders.filter { $0.status == "running" }.count) running")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                    if filter != "all" || !search.isEmpty {
+                        HStack {
+                            Text("\(visible.count) of \(orders.count) shown").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Clear filters") { filter = "all"; search = "" }
+                                .buttonStyle(.borderless).frame(minHeight: 44)
+                        }.font(.subheadline)
+                    } else {
+                        Text("\(orders.count) open orders · \(orders.filter { $0.status == "running" }.count) running")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
                 Picker("Show", selection: $filter) {
                     Text("All work").tag("all")

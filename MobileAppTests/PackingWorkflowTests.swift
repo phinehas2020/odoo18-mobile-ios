@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MobileOdoo
 
@@ -172,6 +173,17 @@ final class PackingWorkflowTests: XCTestCase {
     @MainActor
     func testProgressUsesAbsoluteQuantityAndVersionOnDirectRoute() async throws {
         let (model, api) = try await prepared()
+        var pending: [Int?] = []
+        let observation = model.$savingLineId.sink { lineId in
+            pending.append(lineId)
+            if lineId != nil {
+                XCTAssertTrue(model.hasEditableChecklist)
+                XCTAssertFalse(model.canEdit)
+                XCTAssertFalse(model.canFinish)
+                XCTAssertEqual(model.detail?.items.first?.confirmedQuantity, 0)
+            }
+        }
+        defer { observation.cancel() }
         MockURLProtocol.requestHandler = { request in
             XCTAssertEqual(request.httpMethod, "PATCH")
             XCTAssertEqual(request.url?.path, "/api/v1/shopify/packing/42/items/12")
@@ -182,9 +194,46 @@ final class PackingWorkflowTests: XCTestCase {
             XCTAssertNotNil(UUID(uuidString: try XCTUnwrap(body["event_id"] as? String)))
             return Self.response(request, data: try Self.fixture(confirmed: 3, version: 2))
         }
-        await model.setQuantity(lineId: 12, quantity: 3, client: api, online: true)
+        let saved = await model.setQuantity(lineId: 12, quantity: 3, client: api, online: true)
+        XCTAssertTrue(saved)
+        XCTAssertEqual(pending, [nil, 12, nil])
         XCTAssertEqual(model.detail?.version, 2)
         XCTAssertTrue(model.canFinish)
+    }
+
+    @MainActor
+    func testQuantityFeedbackRequiresTheRequestedChangeAndNoReview() async throws {
+        let (model, api) = try await prepared(confirmed: 3)
+        MockURLProtocol.requestHandler = { request in
+            Self.response(request, data: try Self.fixture(confirmed: 0, version: 2))
+        }
+        let undone = await model.setQuantity(lineId: 12, quantity: 0, client: api, online: true)
+        XCTAssertTrue(undone)
+        XCTAssertFalse(model.canFinish)
+        let unchanged = await model.setQuantity(lineId: 12, quantity: 3, client: api, online: true)
+        XCTAssertFalse(unchanged)
+        XCTAssertFalse(model.canFinish)
+        MockURLProtocol.requestHandler = { request in
+            Self.response(request, data: try Self.fixture(confirmed: 3, version: 3, review: "Check the lot."))
+        }
+        let held = await model.setQuantity(lineId: 12, quantity: 3, client: api, online: true)
+        XCTAssertFalse(held)
+        XCTAssertFalse(model.hasEditableChecklist)
+        XCTAssertFalse(model.canFinish)
+        XCTAssertNil(model.savingLineId)
+    }
+
+    @MainActor
+    func testQuantityTimeoutClearsTheSpinnerAndRequiresRefresh() async throws {
+        let (model, api) = try await prepared()
+        MockURLProtocol.requestHandler = { _ in throw URLError(.timedOut) }
+        let saved = await model.setQuantity(lineId: 12, quantity: 3, client: api, online: true)
+        XCTAssertFalse(saved)
+        XCTAssertNil(model.savingLineId)
+        XCTAssertTrue(model.requiresRefresh)
+        XCTAssertFalse(model.hasEditableChecklist)
+        XCTAssertFalse(model.canFinish)
+        XCTAssertEqual(model.detail?.items.first?.confirmedQuantity, 0)
     }
 
     @MainActor

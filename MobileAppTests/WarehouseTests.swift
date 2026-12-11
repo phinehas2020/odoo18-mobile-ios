@@ -67,6 +67,38 @@ final class WarehouseTests: XCTestCase {
         XCTAssertEqual(gate.accept("999999"), "999999")
     }
 
+    func testNextSerialRemainsAvailableUntilDemandIsMet() throws {
+        let json = #"{"id":1,"name":"WH/IN/001","state":"assigned","picking_type_code":"incoming","source_location":{"id":1,"name":"Vendor"},"dest_location":{"id":2,"name":"Stock"},"lines":[],"moves":[{"id":22,"product_id":7,"product_name":"Scale","qty_demanded":2,"qty_done":0,"tracking":"serial"}]}"#
+        let initial = try JSONDecoder().decode(PickingDetail.self, from: Data(json.utf8))
+        func line(_ id: Int, serial: String?) -> PickingLine {
+            PickingLine(id: id, moveId: 22, productId: 7, productName: "Scale", barcode: nil,
+                        qtyDone: 1, qtyReserved: 0, qtyDemanded: 2, uomName: nil,
+                        lotId: nil, lotName: serial, tracking: "serial")
+        }
+        XCTAssertEqual(initial.movesForReceiptEntry.map(\.id), [22])
+        XCTAssertTrue(initial.replacingLine(line(1, serial: nil), recordVersion: "v2").movesForReceiptEntry.isEmpty)
+        let first = initial.replacingLine(line(1, serial: "A"), recordVersion: "v2")
+        XCTAssertEqual(first.movesForReceiptEntry.map(\.id), [22])
+        XCTAssertTrue(first.replacingLine(line(2, serial: "B"), recordVersion: "v3").movesForReceiptEntry.isEmpty)
+        let completed = json.replacingOccurrences(of: "assigned", with: "done")
+        XCTAssertTrue(try JSONDecoder().decode(PickingDetail.self, from: Data(completed.utf8)).movesForReceiptEntry.isEmpty)
+    }
+
+    func testReviewFlagsOnlyProcessedLinesWithMissingTrackingOrInvalidSerialQuantity() {
+        func issue(_ tracking: String, _ quantity: Double, lotId: Int? = nil, lotName: String? = nil) -> String? {
+            PickingLine(id: 1, productId: 7, productName: "Cornmeal", barcode: nil, qtyDone: quantity,
+                        qtyReserved: 0, qtyDemanded: 5, uomName: nil, lotId: lotId, lotName: lotName,
+                        tracking: tracking).transferReviewIssue
+        }
+        XCTAssertNil(issue("lot", 0))
+        XCTAssertNil(issue("none", 3))
+        XCTAssertNil(issue("lot", 3, lotId: 27))
+        XCTAssertNil(issue("serial", 1, lotName: "A7"))
+        XCTAssertEqual(issue("lot", 3, lotName: ""), "Cornmeal needs a lot.")
+        XCTAssertEqual(issue("serial", 1), "Cornmeal needs a serial number.")
+        XCTAssertTrue(issue("serial", 2, lotId: 27)?.contains("quantity of 1") == true)
+    }
+
     @MainActor
     func testCreatingReceiptLineUsesAbsoluteQuantityAndMoveContract() async throws {
         let api = client()
